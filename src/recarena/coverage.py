@@ -25,7 +25,7 @@ from dataclasses import replace
 import numpy as np
 
 from .benchmark import target_policies
-from .data import collect, true_value
+from .data import TrueValue, collect, true_value
 from .estimators import EstimationTask
 from .intervals import INTERVAL_ESTIMATORS, METHODS, bootstrap_counts, intervals, session_stats
 from .policies import SoftmaxPolicy
@@ -139,6 +139,27 @@ def summarize(groups: dict[tuple, list[tuple]]) -> list[dict]:
     return out
 
 
+def _write_truth(path, truths) -> None:
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["hidden_appeal", "sponsored_annoyance", "catalog", "policy", "reward", "reward_se", "cost", "cost_se"])
+        for (world, c, p), t in truths.items():
+            w.writerow([*world, c, p, t.reward, t.reward_stderr, t.cost, t.cost_stderr])
+
+
+def _read_truth(path):
+    if not os.path.exists(path):
+        return None
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        return {
+            ((float(r["hidden_appeal"]), float(r["sponsored_annoyance"])), int(r["catalog"]), r["policy"]): TrueValue(
+                float(r["reward"]), float(r["reward_se"]), float(r["cost"]), float(r["cost_se"])
+            )
+            for r in reader
+        }
+
+
 def run(sizes, catalogs, repeats, truth_runs, resamples, seed, workers, output_dir, dr_repeats=None, dr_sizes=None):
     """DR needs two model fits per target and kind, about 40 times the cost of the weighted
     estimators, so it can run on the first ``dr_repeats`` datasets of the ``dr_sizes`` only."""
@@ -159,34 +180,50 @@ def run(sizes, catalogs, repeats, truth_runs, resamples, seed, workers, output_d
     ]
 
     started = time.time()
+    fields = ["world", "catalog", "n", "policy", "kind", "estimator", "model", "value"]
+    fields += [f"{m}_{side}" for m in METHODS for side in ("low", "high")]
+    truth_path = os.path.join(output_dir, "truth.csv")
+    blocks_dir = os.path.join(output_dir, "blocks")
+    os.makedirs(blocks_dir, exist_ok=True)
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        truths = dict(
-            pool.map(truth_job, [(*k, truth_runs, s) for k, s in zip(truth_keys, truth_seeds.spawn(len(truth_keys)))])
-        )
-        print(f"truth done in {time.time() - started:.0f} s", flush=True)
-        with open(os.path.join(output_dir, "truth.csv"), "w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            w.writerow(["hidden_appeal", "sponsored_annoyance", "catalog", "policy", "reward", "reward_se", "cost", "cost_se"])
-            for (world, c, p), t in truths.items():
-                w.writerow([*world, c, p, t.reward, t.reward_stderr, t.cost, t.cost_stderr])
+        # Resumable: the truth and each (world, catalog, size) block are saved as soon as they
+        # are done, and a rerun with the same arguments reuses them. Every dataset has its own
+        # seed, so a resumed run gives the same numbers as an uninterrupted one.
+        truths = _read_truth(truth_path)
+        if truths is None:
+            truth_jobs = [(*k, truth_runs, s) for k, s in zip(truth_keys, truth_seeds.spawn(len(truth_keys)))]
+            truths = dict(pool.map(truth_job, truth_jobs))
+            _write_truth(truth_path, truths)
+            print(f"truth done in {time.time() - started:.0f} s", flush=True)
 
         jobs = [(w, c, n, resamples, dr, s) for (w, c, n, dr), s in zip(estimate_keys, estimate_seeds.spawn(len(estimate_keys)))]
-        fields = ["world", "catalog", "n", "policy", "kind", "estimator", "model", "value"]
-        fields += [f"{m}_{side}" for m in METHODS for side in ("low", "high")]
+        blocks: dict[tuple, list] = {}
+        for job in jobs:
+            blocks.setdefault(job[:3], []).append(job)
         groups: dict[tuple, list[tuple]] = {}
-        raw_path = os.path.join(output_dir, "raw.csv")
-        with open(raw_path, "w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            w.writerow(["hidden_appeal", "sponsored_annoyance", *fields[1:], "truth"])
-            for i, ((world, c, n), rows) in enumerate(pool.map(estimate_job, jobs, chunksize=4)):
-                for row in rows:
-                    t = truths[(world, c, row[0])]
-                    truth = t.reward if row[1] == "reward" else t.cost
-                    policy, kind, estimator, model, value, *bounds = row
-                    groups.setdefault((world, model, n, policy, kind, estimator), []).append((value, truth, *bounds))
-                    w.writerow([*world, c, n, *row, truth])
-                if (i + 1) % 500 == 0:
-                    print(f"{i + 1}/{len(jobs)} datasets, {time.time() - started:.0f} s", flush=True)
+        for b, (key, block_jobs) in enumerate(blocks.items()):
+            world, c, n = key
+            path = os.path.join(blocks_dir, f"a{world[0]:g}_s{world[1]:g}_c{c}_n{n}.csv")
+            if os.path.exists(path):
+                with open(path, newline="", encoding="utf-8") as f:
+                    reader = csv.reader(f)
+                    next(reader)
+                    rows = [[r[0], r[1], r[2], r[3], *map(float, r[4:])] for r in reader]
+                status = "loaded"
+            else:
+                rows = [row for _, job_rows in pool.map(estimate_job, block_jobs, chunksize=2) for row in job_rows]
+                tmp = path + ".tmp"
+                with open(tmp, "w", newline="", encoding="utf-8") as f:
+                    w = csv.writer(f)
+                    w.writerow(fields[3:])
+                    w.writerows(rows)
+                os.replace(tmp, path)
+                status = "done"
+            for policy, kind, estimator, model, value, *bounds in rows:
+                t = truths[(world, c, policy)]
+                truth = t.reward if kind == "reward" else t.cost
+                groups.setdefault((world, model, n, policy, kind, estimator), []).append((value, truth, *bounds))
+            print(f"block {b + 1}/{len(blocks)} {status}: world {world}, catalog {c}, n {n}, {time.time() - started:.0f} s", flush=True)
 
     summary = summarize(groups)
     with open(os.path.join(output_dir, "summary.csv"), "w", newline="", encoding="utf-8") as f:
@@ -281,6 +318,9 @@ def main() -> None:
     parser.add_argument("--dr-repeats", type=int, default=None, help="DR on only this many datasets per cell (default: all)")
     parser.add_argument("--dr-sizes", type=int, nargs="+", default=None, help="DR at only these sizes (default: all)")
     args = parser.parse_args()
+    # One thread per worker: with a multithreaded BLAS, every worker otherwise starts a thread per core.
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(var, "1")
     report = run(
         args.sizes, args.catalogs, args.repeats, args.truth, args.resamples, args.seed, args.workers, args.output_dir,
         args.dr_repeats, args.dr_sizes,
