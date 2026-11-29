@@ -108,7 +108,7 @@ def summarize(groups: dict[tuple, list[tuple]]) -> list[dict]:
         values, truth = a[:, 0], a[:, 1]
         for j, m in enumerate(METHODS):
             lo, hi = a[:, 2 + 2 * j], a[:, 3 + 2 * j]
-            ok = np.isfinite(lo) & np.isfinite(hi)
+            ok = ~np.isnan(lo) & ~np.isnan(hi)  # an infinite interval counts: it covers, and is too wide
             if not ok.any():
                 continue
             t, l, h = truth[ok], lo[ok], hi[ok]

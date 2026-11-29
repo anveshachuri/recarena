@@ -21,6 +21,12 @@ Methods:
   only. It needs the range of a session's score, and the true range is unknown here, so it
   uses the range seen in the logs. That makes it a heuristic, not a guarantee: it can still
   miss when the largest weights were never logged.
+- ``ess``: the effective sample size correction of Jeunen et al. (RecSys 2024, Section 4),
+  for IPS and SNIPS only, which are the estimators it was proposed for. It computes the
+  reward-dependent l-infinity effective sample size ESS = sum_i |w_i r_i| / max_i |w_i r_i|
+  (their eq. 16), sets N~ = 1 + N (ESS - 1) / ESS (eq. 11), and uses N~ in place of N in
+  the normal interval (eq. 12): value +/- 1.96 sqrt(sum_i infl_i^2 / (N~ (N~ - 1))). When
+  ESS is 1 the interval is infinite.
 
 For DR, the fitted model is held fixed while sessions are resampled. Direct has no interval:
 its error is mostly model-fitting noise, which per-session scores don't show (issue #22).
@@ -35,7 +41,8 @@ import numpy as np
 from .estimators import EstimationTask, discounted
 
 Z = 1.959963984540054  # 97.5% point of the standard normal
-METHODS = ("normal", "percentile", "studentized", "bernstein")
+METHODS = ("normal", "percentile", "studentized", "bernstein", "ess")
+ESS_ESTIMATORS = ("IPS", "SNIPS")
 INTERVAL_ESTIMATORS = ("IPS", "SNIPS", "PDIS", "SNPDIS", "DR")
 
 
@@ -49,6 +56,8 @@ class SessionStats:
 
     numerator: np.ndarray
     denominator: np.ndarray | None = None
+    # True for whole-session IPS and SNIPS, where the ESS correction applies.
+    session_weighted: bool = False
 
     def __post_init__(self) -> None:
         num = np.asarray(self.numerator, dtype=float)
@@ -94,10 +103,10 @@ def session_stats(task: EstimationTask, estimator: str) -> SessionStats:
     """The per-session columns behind one of ``INTERVAL_ESTIMATORS``. Its value matches ``estimate_all``."""
     values = discounted(task.values, task.gamma)
     if estimator == "IPS":
-        return SessionStats(task.ratios.prod(axis=1) * values.sum(axis=1))
+        return SessionStats(task.ratios.prod(axis=1) * values.sum(axis=1), session_weighted=True)
     if estimator == "SNIPS":
         weights = task.ratios.prod(axis=1)
-        return SessionStats(weights * values.sum(axis=1), weights)
+        return SessionStats(weights * values.sum(axis=1), weights, session_weighted=True)
     if estimator == "PDIS":
         return SessionStats(np.sum(np.cumprod(task.ratios, axis=1) * values, axis=1))
     if estimator == "SNPDIS":
@@ -149,6 +158,29 @@ def empirical_bernstein(scores: np.ndarray, alpha: float = 0.05) -> tuple[float,
     return mean - half, mean + half
 
 
+def ess_sample_size(stats: SessionStats) -> float:
+    """N~ of Jeunen et al. (2024): eq. 16's effective sample size put through eq. 11.
+
+    For IPS and SNIPS the numerator is w_i r_i, so |numerator| is the w_i |r_i| of eq. 16.
+    """
+    terms = np.abs(stats.numerator[:, 0])
+    if terms.max() == 0:
+        return float(stats.n)
+    ess = terms.sum() / terms.max()
+    return float(1 + stats.n * (ess - 1) / ess)
+
+
+def ess_interval(stats: SessionStats, alpha: float = 0.05) -> tuple[float, float]:
+    """The normal interval with N~ in place of N (Jeunen et al. 2024, eq. 12)."""
+    value = stats.value()
+    n_tilde = ess_sample_size(stats)
+    if n_tilde <= 1:
+        return -np.inf, np.inf
+    z = Z if alpha == 0.05 else _normal_quantile(1 - alpha / 2)
+    half = z * np.sqrt(np.sum(stats.influence() ** 2) / (n_tilde * (n_tilde - 1)))
+    return value - half, value + half
+
+
 def intervals(
     stats: SessionStats, counts: np.ndarray | None = None, alpha: float = 0.05
 ) -> dict[str, tuple[float, float]]:
@@ -171,6 +203,8 @@ def intervals(
             out["studentized"] = (value, value)
     if stats.is_mean:
         out["bernstein"] = empirical_bernstein(stats.numerator.sum(axis=1), alpha)
+    if stats.session_weighted:
+        out["ess"] = ess_interval(stats, alpha)
     return out
 
 
