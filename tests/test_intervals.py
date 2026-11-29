@@ -115,3 +115,26 @@ def test_heavy_tails_under_cover():
 
     cov = _coverage(make, truth=1.0, reps=400, resamples=100)
     assert cov["normal"] < 0.6
+
+
+def test_split_run_matches_one_run(tmp_path, monkeypatch):
+    """Running the parts one at a time (as the CI matrix does) gives the same summary as one run."""
+    import recarena.coverage as cov
+
+    args = dict(sizes=[60], catalogs=1, repeats=3, truth_runs=2000, resamples=40, seed=3, workers=1, dr_repeats=1)
+    whole = tmp_path / "whole"
+    report = cov.run(output_dir=str(whole), **args)
+
+    monkeypatch.setattr(cov, "PART_SIZE", 2)
+    monkeypatch.setattr(cov, "TRUTH_PART_SIZE", 7)
+    split = tmp_path / "split"
+    truth_parts, parts = cov.plan(args["sizes"], 1, 3, 2000, 40, 3, 1, args["sizes"])
+    assert len(parts) > len(cov.worlds())  # the blocks really were split
+    with pytest.raises(FileNotFoundError):
+        cov.run(output_dir=str(split), no_compute=True, **args)
+    for i in range(len(truth_parts)):
+        assert cov.run(output_dir=str(split), truth_part=i, **args) is None
+    for i in range(len(parts)):
+        assert cov.run(output_dir=str(split), part=i, **args) is None
+    assert cov.run(output_dir=str(split), no_compute=True, **args) == report
+    assert (split / "summary.csv").read_text() == (whole / "summary.csv").read_text()

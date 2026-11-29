@@ -160,17 +160,24 @@ def _read_truth(path):
         }
 
 
-def run(sizes, catalogs, repeats, truth_runs, resamples, seed, workers, output_dir, dr_repeats=None, dr_sizes=None):
-    """DR needs two model fits per target and kind, about 40 times the cost of the weighted
-    estimators, so it can run on the first ``dr_repeats`` datasets of the ``dr_sizes`` only."""
-    dr_repeats = repeats if dr_repeats is None else dr_repeats
-    dr_sizes = sizes if dr_sizes is None else dr_sizes
-    os.makedirs(output_dir, exist_ok=True)
+TRUTH_PART_SIZE = 10  # true values per truth part
+PART_SIZE = 125  # logged datasets per estimate part
+
+
+def plan(sizes, catalogs, repeats, truth_runs, resamples, seed, dr_repeats, dr_sizes):
+    """Split the run into independent parts, each with its own seeds.
+
+    Returns (truth_parts, estimate_parts). A truth part is a list of truth jobs. An estimate
+    part is ((world, catalog, n, index), jobs) with at most ``PART_SIZE`` datasets of one
+    (world, catalog, size) block. Every dataset keeps the seed it would get in one big run,
+    so splitting doesn't change any number.
+    """
     ws = worlds()
     policy_names = [p.name for p in target_policies(Catalog.generate(SimConfig()))]
-    root = np.random.SeedSequence(seed)
-    truth_seeds, estimate_seeds = root.spawn(2)
+    truth_seeds, estimate_seeds = np.random.SeedSequence(seed).spawn(2)
     truth_keys = [(w, c, p) for w in ws for c in range(catalogs) for p in policy_names]
+    truth_jobs = [(*k, truth_runs, s) for k, s in zip(truth_keys, truth_seeds.spawn(len(truth_keys)))]
+    truth_parts = [truth_jobs[i : i + TRUTH_PART_SIZE] for i in range(0, len(truth_jobs), TRUTH_PART_SIZE)]
     estimate_keys = [
         (w, c, n, i < dr_repeats and n in dr_sizes)
         for w in ws
@@ -178,52 +185,128 @@ def run(sizes, catalogs, repeats, truth_runs, resamples, seed, workers, output_d
         for n in sizes
         for i in range(repeats)
     ]
+    seeds = estimate_seeds.spawn(len(estimate_keys))
+    jobs = [(w, c, n, resamples, dr, s) for (w, c, n, dr), s in zip(estimate_keys, seeds)]
+    blocks: dict[tuple, list] = {}
+    for job in jobs:
+        blocks.setdefault(job[:3], []).append(job)
+    parts = []
+    for (w, c, n), block_jobs in blocks.items():
+        for k in range(0, len(block_jobs), PART_SIZE):
+            parts.append(((w, c, n, k // PART_SIZE), block_jobs[k : k + PART_SIZE]))
+    return truth_parts, parts
 
-    started = time.time()
+
+def part_cost(part) -> float:
+    """Rough relative cost of an estimate part: DR's model fits dominate."""
+    (world, _, n, _), jobs = part
+    fits = 2 * len(models_for(world))
+    return sum(n * (1 + 20 * fits * job[4]) for job in jobs)
+
+
+def _part_path(output_dir, key) -> str:
+    world, c, n, k = key
+    return os.path.join(output_dir, "blocks", f"a{world[0]:g}_s{world[1]:g}_c{c}_n{n}_p{k}.csv")
+
+
+def _truth_part_path(output_dir, i) -> str:
+    return os.path.join(output_dir, "truth", f"part{i}.csv")
+
+
+def _write_rows(path, header, rows) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        w.writerows(rows)
+    os.replace(tmp, path)
+
+
+def _read_rows(path):
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        next(reader)
+        return [[r[0], r[1], r[2], r[3], *map(float, r[4:])] for r in reader]
+
+
+def run(
+    sizes,
+    catalogs,
+    repeats,
+    truth_runs,
+    resamples,
+    seed,
+    workers,
+    output_dir,
+    dr_repeats=None,
+    dr_sizes=None,
+    truth_part=None,
+    part=None,
+    no_compute=False,
+):
+    """Run everything that isn't saved yet, then summarize. Returns the Markdown report.
+
+    DR needs two model fits per target and kind, about 40 times the cost of the weighted
+    estimators, so it can run on the first ``dr_repeats`` datasets of the ``dr_sizes`` only.
+
+    Every part is saved as soon as it is done, and a rerun with the same arguments reuses
+    it. With ``truth_part`` or ``part`` set, only that one part is computed (used to spread
+    the run over many machines) and None is returned. With ``no_compute``, a missing part
+    is an error instead of being computed.
+    """
+    dr_repeats = repeats if dr_repeats is None else dr_repeats
+    dr_sizes = sizes if dr_sizes is None else dr_sizes
+    for sub in ("truth", "blocks"):
+        os.makedirs(os.path.join(output_dir, sub), exist_ok=True)
+    truth_parts, parts = plan(sizes, catalogs, repeats, truth_runs, resamples, seed, dr_repeats, dr_sizes)
     fields = ["world", "catalog", "n", "policy", "kind", "estimator", "model", "value"]
     fields += [f"{m}_{side}" for m in METHODS for side in ("low", "high")]
-    truth_path = os.path.join(output_dir, "truth.csv")
-    blocks_dir = os.path.join(output_dir, "blocks")
-    os.makedirs(blocks_dir, exist_ok=True)
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        # Resumable: the truth and each (world, catalog, size) block are saved as soon as they
-        # are done, and a rerun with the same arguments reuses them. Every dataset has its own
-        # seed, so a resumed run gives the same numbers as an uninterrupted one.
-        truths = _read_truth(truth_path)
-        if truths is None:
-            truth_jobs = [(*k, truth_runs, s) for k, s in zip(truth_keys, truth_seeds.spawn(len(truth_keys)))]
-            truths = dict(pool.map(truth_job, truth_jobs))
-            _write_truth(truth_path, truths)
-            print(f"truth done in {time.time() - started:.0f} s", flush=True)
+    started = time.time()
 
-        jobs = [(w, c, n, resamples, dr, s) for (w, c, n, dr), s in zip(estimate_keys, estimate_seeds.spawn(len(estimate_keys)))]
-        blocks: dict[tuple, list] = {}
-        for job in jobs:
-            blocks.setdefault(job[:3], []).append(job)
+    def check_allowed(path, what):
+        if no_compute:
+            raise FileNotFoundError(f"{what} is missing: {path}")
+
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        if part is not None:
+            key, jobs = parts[part]
+            path = _part_path(output_dir, key)
+            if not os.path.exists(path):
+                rows = [row for _, job_rows in pool.map(estimate_job, jobs, chunksize=1) for row in job_rows]
+                _write_rows(path, fields[3:], rows)
+            print(f"part {part} {key} done in {time.time() - started:.0f} s", flush=True)
+            return None
+        truths = {}
+        for i, tjobs in enumerate(truth_parts):
+            if truth_part is not None and i != truth_part:
+                continue
+            path = _truth_part_path(output_dir, i)
+            loaded = _read_truth(path)
+            if loaded is None:
+                check_allowed(path, f"truth part {i}")
+                loaded = dict(pool.map(truth_job, tjobs))
+                _write_truth(path, loaded)
+            truths.update(loaded)
+        if truth_part is not None:
+            print(f"truth part {truth_part} done in {time.time() - started:.0f} s", flush=True)
+            return None
+        _write_truth(os.path.join(output_dir, "truth.csv"), truths)
+
         groups: dict[tuple, list[tuple]] = {}
-        for b, (key, block_jobs) in enumerate(blocks.items()):
-            world, c, n = key
-            path = os.path.join(blocks_dir, f"a{world[0]:g}_s{world[1]:g}_c{c}_n{n}.csv")
+        for i, (key, jobs) in enumerate(parts):
+            world, c, n, _ = key
+            path = _part_path(output_dir, key)
             if os.path.exists(path):
-                with open(path, newline="", encoding="utf-8") as f:
-                    reader = csv.reader(f)
-                    next(reader)
-                    rows = [[r[0], r[1], r[2], r[3], *map(float, r[4:])] for r in reader]
-                status = "loaded"
+                rows = _read_rows(path)
             else:
-                rows = [row for _, job_rows in pool.map(estimate_job, block_jobs, chunksize=2) for row in job_rows]
-                tmp = path + ".tmp"
-                with open(tmp, "w", newline="", encoding="utf-8") as f:
-                    w = csv.writer(f)
-                    w.writerow(fields[3:])
-                    w.writerows(rows)
-                os.replace(tmp, path)
-                status = "done"
+                check_allowed(path, f"part {i}")
+                rows = [row for _, job_rows in pool.map(estimate_job, jobs, chunksize=2) for row in job_rows]
+                _write_rows(path, fields[3:], rows)
+                print(f"part {i + 1}/{len(parts)} done: {key}, {time.time() - started:.0f} s", flush=True)
             for policy, kind, estimator, model, value, *bounds in rows:
                 t = truths[(world, c, policy)]
                 truth = t.reward if kind == "reward" else t.cost
                 groups.setdefault((world, model, n, policy, kind, estimator), []).append((value, truth, *bounds))
-            print(f"block {b + 1}/{len(blocks)} {status}: world {world}, catalog {c}, n {n}, {time.time() - started:.0f} s", flush=True)
 
     summary = summarize(groups)
     with open(os.path.join(output_dir, "summary.csv"), "w", newline="", encoding="utf-8") as f:
@@ -317,16 +400,30 @@ def main() -> None:
     parser.add_argument("--output-dir", default="results/coverage")
     parser.add_argument("--dr-repeats", type=int, default=None, help="DR on only this many datasets per cell (default: all)")
     parser.add_argument("--dr-sizes", type=int, nargs="+", default=None, help="DR at only these sizes (default: all)")
+    parser.add_argument("--list-parts", action="store_true", help="Print the part ids as JSON and exit (for a CI matrix)")
+    parser.add_argument("--truth-part", type=int, default=None, help="Compute only this truth part")
+    parser.add_argument("--part", type=int, default=None, help="Compute only this estimate part")
+    parser.add_argument("--no-compute", action="store_true", help="Only summarize saved parts; a missing part is an error")
     args = parser.parse_args()
     # One thread per worker: with a multithreaded BLAS, every worker otherwise starts a thread per core.
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ.setdefault(var, "1")
+    dr_repeats = args.repeats if args.dr_repeats is None else args.dr_repeats
+    dr_sizes = args.sizes if args.dr_sizes is None else args.dr_sizes
+    if args.list_parts:
+        truth_parts, parts = plan(
+            args.sizes, args.catalogs, args.repeats, args.truth, args.resamples, args.seed, dr_repeats, dr_sizes
+        )
+        # most expensive first, so the long parts start early
+        order = sorted(range(len(parts)), key=lambda i: -part_cost(parts[i]))
+        print(json.dumps({"truth": list(range(len(truth_parts))), "estimate": order}))
+        return
     report = run(
         args.sizes, args.catalogs, args.repeats, args.truth, args.resamples, args.seed, args.workers, args.output_dir,
-        args.dr_repeats, args.dr_sizes,
+        dr_repeats, dr_sizes, args.truth_part, args.part, args.no_compute,
     )
-    print(report)
-
+    if report is not None:
+        print(report)
 
 if __name__ == "__main__":
     main()
