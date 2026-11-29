@@ -30,6 +30,7 @@ The full stress test takes a long time. Don't run it unless the task needs it.
 | `src/recarena/budget.py` | False approvals and false rejections of budgets, and deciding with an upper bound on cost (#16) |
 | `src/recarena/weight_mass.py` | The mean session weight as a warning sign for far targets (#24) |
 | `src/recarena/late_steps.py` | Per-decision error split by step, and discounting against truncating the session (#31) |
+| `src/recarena/pick.py` | Picking a policy under a budget from logs, and how often the pick breaks it (#33) |
 | `tests/test_recarena.py` | Hand calculations and statistical checks |
 
 ## Rules that are easy to break

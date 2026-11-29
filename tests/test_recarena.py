@@ -1643,3 +1643,47 @@ def test_late_steps_experiment_runs_and_reports_far_targets():
     assert "## SNPDIS, cost: signed error of each block of steps" in report
     assert "| default + 10% uniform | 100 | much greedier | first 5 steps |" in report
     assert "## Step by step reward error for pushes sponsored" in report
+
+
+# ---------------------------------------------------------------------------
+# Picking a policy under a budget from logs (issue #33)
+# ---------------------------------------------------------------------------
+
+
+def test_pick_takes_the_best_estimated_reward_that_passes_the_budget():
+    from recarena.pick import pick
+
+    reward = [0.5, 0.9, 0.7, 1.0, float("nan")]
+    bound = [1.0, 3.0, 1.5, float("nan"), 0.0]
+    assert pick(reward, bound, budget=2.0, fallback=0) == 2  # 0.9 breaks the bound, 1.0 has no bound.
+    assert pick(reward, bound, budget=3.0, fallback=0) == 1
+    assert pick(reward, bound, budget=0.5, fallback=4) == 4  # Nothing passes (the NaN reward never does).
+    assert pick([0.7, 0.7], [1.0, 1.0], budget=2.0, fallback=1) == 0  # Ties go to the first.
+    assert pick(reward, bound, budget=1.5, fallback=0) == 2  # A bound equal to the budget passes.
+
+
+def test_pick_candidates_include_the_logging_policy():
+    from recarena.pick import LOGGING, candidate_policies
+
+    catalog = Catalog.generate(SimConfig())
+    candidates = candidate_policies(catalog)
+    names = [p.name for p in candidates]
+    assert len(names) == len(set(names)) == 16
+    logging = candidates[names.index(LOGGING)]
+    default = SoftmaxPolicy(catalog, "logging")
+    obs = np.random.default_rng(0).random((4, catalog.topics.shape[1] + 2))
+    np.testing.assert_allclose(logging.scores(obs), default.scores(obs))
+
+
+def test_pick_experiment_runs_and_true_costs_never_break_the_budget():
+    from recarena.pick import ESTIMATORS, run
+
+    report = run(catalogs=1, sizes=[100], repeats=3, truth_runs=500, seed=0, workers=1)
+    assert "## Budget 2× the logging policy's cost, 100 sessions" in report
+    assert "## Budget 2.5× the logging policy's cost, 100 sessions" in report
+    for e in ESTIMATORS:
+        assert f"| {e} | point |" in report
+        assert f"| {e} | 95% |" in report
+        # With the true costs as the bound, the pick always fits the budget.
+        rows = [line for line in report.splitlines() if line.startswith(f"| {e} | true cost |")]
+        assert len(rows) == 2 and all(line.split("|")[3].strip() == "0 ± 0%" for line in rows)

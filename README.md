@@ -280,6 +280,21 @@ The check above tests whether the per-session sum of (ratio - 1) has mean 0, and
 python -m recarena.propensity_check --sizes 1000 5000 --repeats 50 --truth 100000 --workers 4 --output results/propensity_check.md
 ```
 
+## Picking a policy under a budget from logs (#33)
+
+The budget experiment (#16) scores one policy at a time. `python -m recarena.pick` uses each logged dataset to pick one of 16 softmax candidates (history weight 1 or 4, sponsored weight 0 to 1.5, temperature 1 or 0.5): the best estimated reward among those whose cost bound fits the budget, with the cost bound either the point estimate or `budget.upper_bound` at 80% to 99%. It then measures the pick's true reward and cost. In the default world the best reward candidates are also the cheapest, so the budget never binds; this experiment uses the linked appeal world from #9 (`hidden_appeal=1`, `appeal_sponsored_shift=1`), where reward rises with sponsored exposure. Budgets are 2 and 2.5 times the logging policy's true cost. Only IPS, SNIPS, PDIS and SNPDIS are scored, because Direct and DR fit a model per candidate and were too slow for 16 candidates. Full tables are in [`results/pick.md`](results/pick.md). What it found, with 150 logged datasets per row over 5 catalogs (± Monte Carlo standard error):
+
+- **SNPDIS picks break the budget most.** By the point estimate, its pick broke the budget in 43% ± 4 (2×, 1,000 sessions) and 46% ± 4 (2×, 5,000 sessions) of datasets, against 10% ± 2 and 13% ± 3 for IPS. PDIS was close to SNPDIS (34% and 48%).
+- **The search did not add to single policy false approvals here, it removed many.** Averaged over truly infeasible candidates, each one's own point estimate passed the budget in 52% to 98% of datasets, and at least one passed in 94% to 100%, yet the picks broke the budget far less often. A plausible reason, not tested here: reward and cost use the same weights, so a candidate whose cost is underestimated usually has its reward underestimated too, and the search passes it over.
+- **An upper bound helps IPS and PDIS more than SNPDIS.** At 99%, IPS never broke the budget and PDIS broke it in 1% to 9%, but SNPDIS still broke it in 9% to 17% across the four rows. SNPDIS's cost underestimate on far targets (#16, #31) is a bias, which a wider normal interval doesn't fix.
+- **Safety costs reward.** IPS's safe picks gave up 6.5% to 17.9% of the best feasible reward at 99%. With the true costs as the bound, which isolates the reward estimate, SNPDIS had the lowest regret (1.4% ± 0.2 to 6.0% ± 0.5) and IPS the highest (5.0% to 13.4%).
+
+**Limits:** one world chosen so the budget binds, one candidate grid, two budget ratios, 150 datasets per row (a rate near 50% has a standard error of about 4 points), and datasets from the same catalog share true values. Reproduce with:
+
+```bash
+python -m recarena.pick --catalogs 5 --sizes 1000 5000 --repeats 30 --truth 100000 --workers 4 --output results/pick.md
+```
+
 ## How it's tested
 
 The tests compare the simulator with values worked out by hand from every possible slate, check the estimators against hand-calculated answers, and confirm that doubly robust stays unbiased even with a deliberately wrong model.
