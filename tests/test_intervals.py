@@ -138,3 +138,42 @@ def test_split_run_matches_one_run(tmp_path, monkeypatch):
         assert cov.run(output_dir=str(split), part=i, **args) is None
     assert cov.run(output_dir=str(split), no_compute=True, **args) == report
     assert (split / "summary.csv").read_text() == (whole / "summary.csv").read_text()
+
+
+def test_ess_interval_hand_calculation():
+    """Jeunen et al. (2024): ESS = sum |w r| / max |w r|, N~ = 1 + N (ESS - 1) / ESS, N -> N~."""
+    from recarena.intervals import Z, ess_interval, ess_sample_size
+
+    stats = SessionStats(np.array([1.0, 1.0, 2.0]), session_weighted=True)
+    assert ess_sample_size(stats) == pytest.approx(2.5)  # ESS = 4 / 2 = 2
+    lo, hi = ess_interval(stats)
+    half = Z * np.sqrt((2 / 3) / (2.5 * 1.5))  # influence values -1/3, -1/3, 2/3
+    assert (lo, hi) == pytest.approx((4 / 3 - half, 4 / 3 + half))
+    # equal terms: ESS = N, so it is the normal interval
+    equal = SessionStats(np.full(50, 0.7) + np.r_[0.0, 1e-12 * np.ones(49)], session_weighted=True)
+    assert ess_interval(equal) == pytest.approx(intervals(equal)["normal"], rel=1e-6)
+    # one session holds all the weight: ESS = 1 and the interval is infinite
+    assert ess_interval(SessionStats(np.r_[3.0, np.zeros(9)], session_weighted=True)) == (-np.inf, np.inf)
+
+
+def test_ess_interval_only_for_ips_and_snips(logged):
+    config, catalog, data = logged
+    task = EstimationTask(data, data.rewards, target_policies(catalog)[3], config.examine_decay, np.random.default_rng(1))
+    for e in INTERVAL_ESTIMATORS:
+        assert ("ess" in intervals(session_stats(task, e))) == (e in ("IPS", "SNIPS"))
+
+
+def test_summary_counts_infinite_intervals_as_covering():
+    from recarena.coverage import summarize
+    from recarena.intervals import METHODS
+
+    nan = float("nan")
+    j = METHODS.index("ess")
+    def row(lo, hi):
+        bounds = [nan] * (2 * len(METHODS))
+        bounds[0:2] = [0.9, 1.1]  # normal
+        bounds[2 * j : 2 * j + 2] = [lo, hi]
+        return (1.0, 1.0, *bounds)
+    groups = {((0.0, 0.0), "none", 100, "much greedier", "reward", "IPS"): [row(-np.inf, np.inf), row(1.2, 1.3)]}
+    ess = next(s for s in summarize(groups) if s["method"] == "ess")
+    assert ess["datasets"] == 2 and ess["coverage"] == 0.5 and ess["wide_share"] == 0.5
