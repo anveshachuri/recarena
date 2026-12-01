@@ -1727,3 +1727,71 @@ def test_json_writes_nan_and_infinity_as_null(tmp_path):
     assert "NaN" not in text and "Infinity" not in text
     data = json.loads(text)
     assert data == {"runs": [{"reward_estimate": None, "cost_estimate": None, "n": 3}], "x": [1.5, None]}
+
+
+# ---------------------------------------------------------------------------
+# Signals from the logs alone that might warn of a large error (issue #10)
+# ---------------------------------------------------------------------------
+
+
+def test_warning_signals_by_hand():
+    from recarena.warning_signs import signals
+
+    estimates = {"IPS": 1.0, "SNIPS": 1.2, "PDIS": 0.9, "SNPDIS": 1.1, "Direct": 0.9, "DR": 1.0}
+    # Session weights 1, 1, 2, 0. Step means: (1 + 0.5 + 2 + 0) / 4 = 0.875, then 1.
+    ratios = np.array([[1.0, 1.0], [0.5, 2.0], [2.0, 1.0], [0.0, 1.0]])
+    s = signals(estimates, ratios, 3.0)
+    assert s["gap"] == pytest.approx(0.2)  # |0.9 - 1.1| / 1.0
+    assert s["spread"] == pytest.approx(0.3)  # (1.2 - 0.9) / median 1.0
+    assert s["mean_weight"] == pytest.approx(1.0)
+    assert s["lowest_step"] == pytest.approx(0.875)
+    assert s["ess"] == pytest.approx(16 / (4 * 6))  # (sum w)^2 / (n sum w^2)
+    assert s["max_share"] == pytest.approx(0.5)
+    assert s["probe"] == 3.0
+
+
+def test_auc_and_rates_by_hand():
+    from recarena.warning_signs import auc, rates
+
+    # Large cases score 0.35 and 0.8; others 0.1 and 0.4. Three of the four pairs are ordered right.
+    assert auc(np.array([0.1, 0.4, 0.35, 0.8]), np.array([False, False, True, True])) == pytest.approx(0.75)
+    assert auc(np.array([1.0, 1.0]), np.array([True, False])) == pytest.approx(0.5)  # A tie counts half.
+    assert auc(np.array([3.0, 1.0, 2.0]), np.array([True, False, True])) == pytest.approx(1.0)
+    assert np.isnan(auc(np.array([1.0, 2.0]), np.array([False, False])))
+    rng = np.random.default_rng(3)
+    scores = rng.integers(0, 4, 60).astype(float)
+    large = rng.random(60) < 0.4
+    pairs = [(a > b) + 0.5 * (a == b) for a in scores[large] for b in scores[~large]]
+    assert auc(scores, large) == pytest.approx(np.mean(pairs))
+    caught, false_alarm = rates(np.array([True, False, True, False]), np.array([True, True, False, False]))
+    assert (caught, false_alarm) == (0.5, 0.5)
+
+
+def test_auc_of_a_signal_independent_of_the_error_is_one_half():
+    from recarena.warning_signs import auc, bootstrap_se
+
+    rng = np.random.default_rng(10)
+    n = 3000
+    score = rng.normal(size=n)
+    large = rng.random(n) < 0.3
+    groups = np.repeat(np.arange(n // 3), 3)  # Three rows per dataset, as with near targets.
+    value = auc(score, large)
+    se = bootstrap_se(groups, lambda i: auc(score[i], large[i]), 200, np.random.default_rng(0))
+    # The usual standard error of an AUC of 0.5 is about sqrt((1/k + 1/m) / 12).
+    k = large.sum()
+    assert se == pytest.approx(np.sqrt((1 / k + 1 / (n - k)) / 12), rel=0.25)
+    assert abs(value - 0.5) < 3 * se
+    # A signal that is the error itself ranks every large error first.
+    assert auc(large + 0.1 * rng.random(n), large) == 1.0
+
+
+def test_warning_signs_report_runs_and_is_reproducible():
+    from recarena.warning_signs import run
+
+    report = run([60], catalogs=1, repeats=2, truth_runs=500, seed=0, workers=1)
+    assert "## AUC of each signal" in report
+    assert "### SNPDIS" in report and "### Direct" in report
+    assert "| ESS share of n (low warns) |" in report
+    assert "| score test statistic above 7.81473 |" in report
+    assert "fired on" in report and "of 10 datasets" in report
+    assert report == run([60], catalogs=1, repeats=2, truth_runs=500, seed=0, workers=2)
