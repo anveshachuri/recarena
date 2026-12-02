@@ -1,0 +1,39 @@
+name: warning signs experiment (#10)
+
+# Runs `python -m recarena.warning_signs` on a GitHub runner and saves the report.
+# Start it by pushing a tag named warning-signs-run-<anything>. It never runs on
+# ordinary pushes or pull requests.
+
+on:
+  push:
+    tags: ["warning-signs-run-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e .
+      - name: Run the experiment
+        run: |
+          mkdir -p out
+          python -c "import sys, numpy; print('python', sys.version.split()[0], 'numpy', numpy.__version__)" | tee out/versions.txt
+          git rev-parse HEAD | tee out/commit.txt
+          python -u -m recarena.warning_signs --catalogs 3 --sizes 1000 5000 --repeats 40 --truth 100000 --workers 4 --output out/warning_signs.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: warning-signs-results
+          path: out/
+          retention-days: 90
