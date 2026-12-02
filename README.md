@@ -295,6 +295,24 @@ The budget experiment (#16) scores one policy at a time. `python -m recarena.pic
 python -m recarena.pick --catalogs 5 --sizes 1000 5000 --repeats 30 --truth 100000 --workers 4 --output results/pick.md
 ```
 
+## Can the logs warn you that an estimate is wrong? (#10)
+
+Outside a simulator there is no true value to compare with. `python -m recarena.warning_signs` computes seven signals that need only the logs, for every logged dataset and target in the five stress test scenarios, and checks whether they are high when an estimator's reward error is large (above 10% of the true value). The signals are the gap between Direct and SNPDIS, the spread across IPS, SNIPS, PDIS, SNPDIS and DR, the two weight diagnostics from #24, the effective sample size (ESS) of the session weights, the largest session weight's share, and the score test from #29. The score is the AUC: the chance that a random case with a large error gets a higher warning than a random case without one, so 0.5 is a coin flip. Full tables are in [`results/warning_signs.md`](results/warning_signs.md). What this first run found, with 3 catalogs and 40 logged datasets per scenario, catalog and size (± bootstrap standard error):
+
+- **The weight signals mostly say "this target is far".** The ESS share was below 0.2 in (rounded) 100% of far cases and 0% of near ones. That is useful, because SNPDIS's error was large in 73% (1,000 sessions) and 61% (5,000) of far cases and in 0% (rounded) of near ones. But within the far targets that threshold warns about essentially everything, so it can't say which estimates are wrong.
+- **The Direct vs SNPDIS gap is the best signal for SNPDIS, and it is far from reliable.** On far targets its AUC was 0.78 ± 0.02 at 1,000 sessions and 0.76 ± 0.02 at 5,000. Warning when the gap is above 0.1 caught 83% and 81% of SNPDIS's large errors, with false alarms on 44% of the other cases at both sizes. Above 0.2 it caught 60% and 46%, with 20% and 17% false alarms.
+- **The same gap is weaker for the other estimators.** On far targets its AUC was 0.65 and 0.68 for PDIS, 0.62 and 0.63 for DR, and 0.49 and 0.56 for Direct.
+- **No signal predicted Direct's large errors well.** On far targets the six signals other than the gap had AUCs of 0.37 to 0.53. For DR the best were the ESS share (0.66 and 0.67) and the largest weight's share (0.65 and 0.67).
+- **The spread across estimators is close to useless within far targets.** Its AUC there was 0.39 to 0.58 over the four estimators scored.
+- **A low mean session weight points the wrong way for DR.** On far targets its AUC was 0.32 and 0.31, below a coin flip, so DR's large errors came more often with higher mean weights. The direction was fixed before the run and was not flipped afterwards.
+- **The score test behaved as expected.** The logged probabilities are exact here, and it fired on 5.1% of 1,200 datasets. Its AUC on far targets was 0.48 to 0.53.
+
+**Limits:** rewards only, 3 catalogs (the standard errors leave out variation between catalogs), one logging policy, one cutoff for a large error, and thresholds chosen by hand. The far group pools two targets and five scenarios, so part of an AUC can come from telling those apart. Near targets had almost no large errors at 1,000 sessions, so their AUCs are very noisy, and at 5,000 sessions the four scored estimators had none. Combined rules and held-out worlds were not tested. This run took 3,194 s on GitHub Actions. Reproduce with:
+
+```bash
+python -m recarena.warning_signs --catalogs 3 --sizes 1000 5000 --repeats 40 --truth 100000 --workers 4 --output results/warning_signs.md
+```
+
 ## How it's tested
 
 The tests compare the simulator with values worked out by hand from every possible slate, check the estimators against hand-calculated answers, and confirm that doubly robust stays unbiased even with a deliberately wrong model.
