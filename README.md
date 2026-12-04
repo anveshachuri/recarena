@@ -313,6 +313,12 @@ Outside a simulator there is no true value to compare with. `python -m recarena.
 python -m recarena.warning_signs --catalogs 3 --sizes 1000 5000 --repeats 40 --truth 100000 --workers 4 --output results/warning_signs.md
 ```
 
+**Does it hold up?** Two options test the first run's findings more fairly. `--costs` scores the same signals against large cost errors. `--held-out` holds out each of the four worlds in turn (hidden appeal on or off, sponsored annoyance on or off), tunes every rule on the other three, and scores it on the held-out world: a single signal gets the threshold that catches 80% of the large errors in the training worlds, and a combined rule is a logistic regression on six signals (all but the score test), fit on the training worlds. Single signals are also scored by their AUC inside each world, so telling worlds apart can't raise it. This larger run has not been done yet; the command is:
+
+```bash
+python -m recarena.warning_signs --catalogs 6 --sizes 1000 5000 --repeats 30 --truth 100000 --workers 4 --costs --held-out --output results/warning_signs.md
+```
+
 ## How it's tested
 
 The tests compare the simulator with values worked out by hand from every possible slate, check the estimators against hand-calculated answers, and confirm that doubly robust stays unbiased even with a deliberately wrong model.

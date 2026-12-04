@@ -19,7 +19,22 @@ thresholds how many large errors it catches and how many false alarms it raises.
 errors come from a bootstrap over logged datasets (all targets of a dataset are kept together),
 so they include dataset noise but not the variation between catalogs.
 
+With ``--costs`` it also scores the same signals against large errors in the cost estimates (the
+gap and spread then come from the cost estimates; the weight signals are the same). With
+``--held-out`` it asks whether a rule holds up on a world it was not tuned on. The stress
+scenarios use four worlds (hidden appeal on or off, sponsored annoyance on or off). For each
+world in turn, every rule is tuned on the other three and scored on the held-out one:
+
+- a single signal warns above a threshold set so that it catches 80% of the large errors in the
+  training worlds;
+- a combined rule is a logistic regression of "large error" on all the signals except the score
+  test, fit on the training worlds, with its threshold set the same way.
+
+Single signals are also scored by their AUC inside each world, so that telling worlds apart
+can't raise it. Nothing in the held-out world is used to tune what is scored there.
+
 python -m recarena.warning_signs --catalogs 3 --sizes 1000 5000 --repeats 40 --truth 100000 --workers 4
+python -m recarena.warning_signs --catalogs 6 --sizes 1000 5000 --repeats 30 --truth 100000 --workers 4 --costs --held-out
 """
 
 from __future__ import annotations
@@ -44,6 +59,9 @@ ESTIMATORS = ("IPS", "SNIPS", "PDIS", "SNPDIS", "Direct", "DR")
 SPREAD_OVER = ("IPS", "SNIPS", "PDIS", "SNPDIS", "DR")
 SCORED = ("SNPDIS", "DR", "Direct", "PDIS")  # Estimators whose large errors the signals try to predict.
 BOOTSTRAP = 200
+CATCH_TARGET = 0.80  # Held-out rules warn above a threshold that catches this share of large errors in training.
+COMBINED_FROM = ("gap", "spread", "mean_weight", "lowest_step", "ess", "max_share")  # Not the score test.
+LOGGED_FEATURES = ("gap", "spread", "ess", "max_share")  # Fit on the log scale, since these span decades.
 
 # name: (label, direction). A warning score is the signal times its direction, so higher always means warn.
 SIGNALS = {
@@ -125,8 +143,13 @@ def bootstrap_se(groups: np.ndarray, stat, reps: int, rng: np.random.Generator) 
 
 
 def estimate_job(job):
-    """One logged dataset: reward estimates and signals for every target. Seeded per job."""
-    scenario, catalog_seed, n, seed = job
+    """One logged dataset: reward estimates and signals for every target. Seeded per job.
+
+    With ``costs`` set (an optional fifth item), each target also gets cost estimates and the cost
+    signals. They are computed after every reward estimate, so the reward results don't change.
+    """
+    scenario, catalog_seed, n, seed, *rest = job
+    with_costs = bool(rest and rest[0])
     config = build_config(scenario, catalog_seed)
     catalog = Catalog.generate(config)
     rng = np.random.default_rng(seed)
@@ -137,7 +160,94 @@ def estimate_job(job):
     for p in target_policies(catalog):
         estimates = estimate_all(data, data.rewards, p, config.examine_decay, rng, scenario.informed_model)
         out[p.name] = (estimates, signals(estimates, importance_ratios(data, p), probe))
+    if with_costs:
+        for p in target_policies(catalog):
+            cost_estimates = estimate_all(data, data.costs, p, config.examine_decay, rng, scenario.informed_model)
+            out[p.name] += (cost_estimates, signals(cost_estimates, importance_ratios(data, p), probe))
     return (scenario.name, catalog_seed, n), out
+
+
+def feature_matrix(rows: list[dict], prefix: str = "") -> np.ndarray:
+    """The signals a combined rule uses, one row per case. ``prefix`` "cost_" takes the gap and spread from costs."""
+    columns = []
+    for key in COMBINED_FROM:
+        source = prefix + key if prefix and f"{prefix}{key}" in rows[0] else key
+        x = np.array([r[source] for r in rows], dtype=float)
+        columns.append(np.log(np.maximum(x, 1e-12)) if key in LOGGED_FEATURES else x)
+    return np.column_stack(columns)
+
+
+def fit_logistic(x: np.ndarray, y: np.ndarray, ridge: float = 1e-2, iterations: int = 100):
+    """Logistic regression with a small ridge penalty, by Newton's method. Returns a scoring function.
+
+    Features are standardized with the training mean and standard deviation; the intercept is not penalized.
+    """
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    mean = x.mean(axis=0)
+    scale = x.std(axis=0)
+    scale[scale == 0] = 1.0
+    z = np.column_stack([np.ones(len(x)), (x - mean) / scale])
+    penalty = ridge * np.eye(z.shape[1])
+    penalty[0, 0] = 0.0
+    beta = np.zeros(z.shape[1])
+    for _ in range(iterations):
+        prob = 1 / (1 + np.exp(-np.clip(z @ beta, -30, 30)))
+        gradient = z.T @ (prob - y) + penalty @ beta * len(y)
+        hessian = (z * (prob * (1 - prob))[:, None]).T @ z + penalty * len(y)
+        step = np.linalg.solve(hessian, gradient)
+        beta -= step
+        if np.max(np.abs(step)) < 1e-10:
+            break
+
+    def score(new: np.ndarray) -> np.ndarray:
+        return np.column_stack([np.ones(len(new)), (np.asarray(new, dtype=float) - mean) / scale]) @ beta
+
+    score.beta = beta
+    return score
+
+
+def catching_threshold(scores: np.ndarray, large: np.ndarray, target: float = CATCH_TARGET) -> float:
+    """The largest threshold t such that warning when score >= t catches at least ``target`` of the large errors."""
+    caught_scores = np.sort(np.asarray(scores, dtype=float)[np.asarray(large, dtype=bool)])
+    if len(caught_scores) == 0:
+        return float("inf")
+    # Warning on the top k large-error scores catches k of them; keep the smallest k with k >= target * count.
+    k = int(np.ceil(target * len(caught_scores) - 1e-9))
+    return float(caught_scores[len(caught_scores) - max(k, 1)])
+
+
+def held_out(scores_or_features: np.ndarray, large: np.ndarray, worlds: np.ndarray, combined: bool):
+    """Leave one world out. Returns (held-out score per case, held-out warning per case).
+
+    For each world, the rule is tuned on the other worlds only: a combined rule is fit there, and
+    either rule's threshold is the one that catches ``CATCH_TARGET`` of the training large errors.
+    A single signal's score needs no fitting, so only its threshold depends on the training worlds.
+    """
+    large = np.asarray(large, dtype=bool)
+    worlds = np.asarray(worlds)
+    score = np.full(len(large), np.nan)
+    warn = np.zeros(len(large), dtype=bool)
+    for w in np.unique(worlds):
+        test = worlds == w
+        train = ~test
+        if combined:
+            if large[train].all() or not large[train].any():
+                continue
+            fitted = fit_logistic(scores_or_features[train], large[train])
+            train_score, test_score = fitted(scores_or_features[train]), fitted(scores_or_features[test])
+        else:
+            train_score, test_score = scores_or_features[train], scores_or_features[test]
+        score[test] = test_score
+        warn[test] = test_score >= catching_threshold(train_score, large[train])
+    return score, warn
+
+
+def within_world_auc(scores: np.ndarray, large: np.ndarray, worlds: np.ndarray) -> float:
+    """Mean over worlds of the AUC inside each world (worlds where it is undefined are left out)."""
+    values = [auc(scores[worlds == w], large[worlds == w]) for w in np.unique(worlds)]
+    values = [v for v in values if not np.isnan(v)]
+    return float(np.mean(values)) if values else float("nan")
 
 
 def _cell(value: float, se: float, percent: bool = False) -> str:
@@ -148,7 +258,17 @@ def _cell(value: float, se: float, percent: bool = False) -> str:
     return f"{value:.2f} ± {se:.2f}"
 
 
-def run(sizes: list[int], catalogs: int, repeats: int, truth_runs: int, seed: int, workers: int) -> str:
+def run(
+    sizes: list[int],
+    catalogs: int,
+    repeats: int,
+    truth_runs: int,
+    seed: int,
+    workers: int,
+    costs: bool = False,
+    held_out_worlds: bool = False,
+) -> str:
+    """The Markdown report. ``costs`` and ``held_out_worlds`` add sections after the reward ones and leave those unchanged."""
     worlds = sorted({(s.hidden_appeal, s.sponsored_annoyance) for s in SCENARIOS})
     targets = [p.name for p in target_policies(Catalog.generate(SimConfig()))]
     truth_keys = [(w, c, p) for w in worlds for c in range(catalogs) for p in targets]
@@ -158,22 +278,29 @@ def run(sizes: list[int], catalogs: int, repeats: int, truth_runs: int, seed: in
     rows = []
     with ProcessPoolExecutor(max_workers=workers) as pool:
         truths = dict(pool.map(truth_job, [(*k, truth_runs, s) for k, s in zip(truth_keys, truth_seeds.spawn(len(truth_keys)))]))
-        jobs = [(*k, s) for k, s in zip(keys, job_seeds.spawn(len(keys)))]
+        jobs = [(*k, s, costs) for k, s in zip(keys, job_seeds.spawn(len(keys)))]
         for dataset, ((name, catalog_seed, n), out) in enumerate(pool.map(estimate_job, jobs)):
             scenario = next(s for s in SCENARIOS if s.name == name)
             world = (scenario.hidden_appeal, scenario.sponsored_annoyance)
-            for p, (estimates, sig) in out.items():
+            for p, (estimates, sig, *cost_part) in out.items():
                 truth = truths[(world, catalog_seed, p)].reward
                 rows.append(
                     {
                         "dataset": dataset,
                         "scenario": name,
+                        "world": worlds.index(world),
                         "n": n,
                         "far": p in FAR_TARGETS,
                         "error": {e: (estimates[e] - truth) / truth for e in ESTIMATORS},
                         **sig,
                     }
                 )
+                if cost_part:
+                    true_cost = truths[(world, catalog_seed, p)].cost
+                    cost_estimates, cost_sig = cost_part
+                    rows[-1]["cost_error"] = {e: (cost_estimates[e] - true_cost) / true_cost for e in ESTIMATORS}
+                    rows[-1]["cost_gap"] = cost_sig["gap"]
+                    rows[-1]["cost_spread"] = cost_sig["spread"]
     truth_se = max(v.reward_stderr / v.reward for v in truths.values())
     boot_rng = np.random.default_rng(boot_seed)
 
@@ -263,7 +390,147 @@ def run(sizes: list[int], catalogs: int, repeats: int, truth_runs: int, seed: in
         f"on {100 * np.mean(probe > CHI2_95[3]):.1f}% of {len(probe)} datasets.",
         "",
     ]
+    world_names = [f"appeal {a:g}, annoyance {b:g}" for a, b in worlds]
+    if costs:
+        lines += cost_sections(rows, groups, select, boot_rng, truths)
+    if held_out_worlds:
+        for kind in ("reward", "cost") if costs else ("reward",):
+            lines += held_out_sections(rows, sizes, kind, world_names, boot_rng)
     return "\n".join(lines)
+
+
+def _error_key(kind: str) -> str:
+    return "error" if kind == "reward" else "cost_error"
+
+
+def _signal_key(kind: str, key: str) -> str:
+    return f"cost_{key}" if kind == "cost" and key in ("gap", "spread") else key
+
+
+def cost_sections(rows, groups, select, boot_rng, truths) -> list[str]:
+    """How often each cost estimate is far off, and the AUC of each signal for large cost errors."""
+    cost_se = max(v.cost_stderr / v.cost for v in truths.values())
+    lines = [
+        "## Costs",
+        "",
+        f"The same datasets, scored on cost. The true cost's standard error is at most {100 * cost_se:.2f}% of the "
+        f"true cost. A large error is one above {100 * LARGE_ERROR:.0f}% of the true cost. The gap and spread are "
+        "computed from the cost estimates; the other signals are the same as for rewards.",
+        "",
+        "### How often each estimator's cost error is large",
+        "",
+        "| Estimator | " + " | ".join(g[0] for g in groups) + " |",
+        "|---|" + "---:|" * len(groups),
+    ]
+    for e in ESTIMATORS:
+        cells = []
+        for _, far, n in groups:
+            large = np.array([abs(r["cost_error"][e]) > LARGE_ERROR for r in select(far, n)])
+            cells.append(f"{100 * large.mean():.0f}% of {len(large)}")
+        lines.append(f"| {e} | " + " | ".join(cells) + " |")
+    lines.append("")
+    for e in SCORED:
+        lines += [f"### AUC for {e}'s cost", "", "| Signal | " + " | ".join(g[0] for g in groups) + " |", "|---|" + "---:|" * len(groups)]
+        for key, (label, direction) in SIGNALS.items():
+            cells = []
+            for _, far, n in groups:
+                sel = select(far, n)
+                score = direction * np.array([r[_signal_key("cost", key)] for r in sel])
+                large = np.array([abs(r["cost_error"][e]) > LARGE_ERROR for r in sel])
+                ds = np.array([r["dataset"] for r in sel])
+                value = auc(score, large)
+                se = bootstrap_se(ds, lambda i: auc(score[i], large[i]), BOOTSTRAP, boot_rng) if not np.isnan(value) else float("nan")
+                cells.append(_cell(value, se))
+            lines.append(f"| {label} | " + " | ".join(cells) + " |")
+        lines.append("")
+    return lines
+
+
+def held_out_sections(rows, sizes, kind, world_names, boot_rng) -> list[str]:
+    """Leave one world out, far targets only (near targets almost never have a large error)."""
+    error_key = _error_key(kind)
+    lines = [
+        f"## Held-out worlds ({kind}s, far targets)",
+        "",
+        f"Each world is held out in turn; rules are tuned on the other {len(world_names) - 1} and scored on it. "
+        f"A rule's threshold is set to catch {100 * CATCH_TARGET:.0f}% of the large errors in the training worlds, "
+        "so a held-out catch rate well below that means the threshold did not carry over. Held-out AUC: single "
+        "signals are scored inside each world and averaged over worlds; the combined rule's held-out scores are "
+        "pooled over worlds. The in-sample row fits and scores the combined rule on all worlds at once, which is "
+        "optimistic and is there only for comparison. With only "
+        f"{len(world_names)} worlds, a rule can look transferable here and still fail on a fifth. ± is a bootstrap "
+        "standard error over logged datasets with the tuned rules held fixed, so it leaves out the noise in tuning.",
+        "",
+    ]
+    for e in ("SNPDIS", "DR", "Direct"):
+        header = []
+        for n in sizes:
+            header += [f"AUC, {n:,}", f"caught / false alarms, {n:,}"]
+        lines += [f"### {e}", "", "| Rule | " + " | ".join(header) + " |", "|---|" + "---|" * len(header)]
+        per_world = {}
+        table = {}
+        for n in sizes:
+            sel = [r for r in rows if r["far"] and r["n"] == n]
+            large = np.array([abs(r[error_key][e]) > LARGE_ERROR for r in sel])
+            worlds = np.array([r["world"] for r in sel])
+            ds = np.array([r["dataset"] for r in sel])
+            for key, (label, direction) in SIGNALS.items():
+                score = direction * np.array([r[_signal_key(kind, key)] for r in sel])
+                _, warn = held_out(score, large, worlds, combined=False)
+                value = within_world_auc(score, large, worlds)
+                se = bootstrap_se(ds, lambda i: within_world_auc(score[i], large[i], worlds[i]), BOOTSTRAP, boot_rng)
+                table.setdefault(label.split(" (")[0], []).extend(_rate_cells(value, se, warn, large, ds, boot_rng))
+            x = feature_matrix(sel, "cost_" if kind == "cost" else "")
+            score, warn = held_out(x, large, worlds, combined=True)
+            known = ~np.isnan(score)
+            value = auc(score[known], large[known])
+            se = bootstrap_se(ds[known], lambda i: auc(score[known][i], large[known][i]), BOOTSTRAP, boot_rng)
+            table.setdefault("combined, held out", []).extend(_rate_cells(value, se, warn, large, ds, boot_rng))
+            if large.all() or not large.any():
+                table.setdefault("combined, in-sample", []).extend(["n/a", "n/a"])
+            else:
+                fitted = fit_logistic(x, large)
+                inside = fitted(x)
+                inside_warn = inside >= catching_threshold(inside, large)
+                se = bootstrap_se(ds, lambda i: auc(inside[i], large[i]), BOOTSTRAP, boot_rng)
+                table.setdefault("combined, in-sample", []).extend(_rate_cells(auc(inside, large), se, inside_warn, large, ds, boot_rng))
+            for w, name in enumerate(world_names):
+                mask = worlds == w
+                if not mask.any():
+                    continue
+                caught, false_alarm = rates(warn[mask], large[mask])
+                world_auc = float("nan") if np.isnan(score[mask]).any() else auc(score[mask], large[mask])
+                per_world.setdefault(name, []).extend(
+                    [
+                        "n/a" if np.isnan(world_auc) else f"{world_auc:.2f}",
+                        f"{100 * large[mask].mean():.0f}% of {mask.sum()}",
+                        ("n/a" if np.isnan(caught) else f"{100 * caught:.0f}%")
+                        + " / "
+                        + ("n/a" if np.isnan(false_alarm) else f"{100 * false_alarm:.0f}%"),
+                    ]
+                )
+        for name, cells in table.items():
+            lines.append(f"| {name} | " + " | ".join(cells) + " |")
+        lines += [
+            "",
+            "Combined rule, by held-out world:",
+            "",
+            "| Held-out world | "
+            + " | ".join(f"AUC, {n:,} | {e} large, {n:,} | caught / false alarms, {n:,}" for n in sizes)
+            + " |",
+            "|---|" + "---|" * (3 * len(sizes)),
+        ]
+        for name, cells in per_world.items():
+            lines.append(f"| {name} | " + " | ".join(cells) + " |")
+        lines.append("")
+    return lines
+
+
+def _rate_cells(value, se, warn, large, ds, boot_rng) -> list[str]:
+    caught, false_alarm = rates(warn, large)
+    se_c = bootstrap_se(ds, lambda i: rates(warn[i], large[i])[0], BOOTSTRAP, boot_rng)
+    se_f = bootstrap_se(ds, lambda i: rates(warn[i], large[i])[1], BOOTSTRAP, boot_rng)
+    return [_cell(value, se), f"{_cell(caught, se_c, True)} / {_cell(false_alarm, se_f, True)}"]
 
 
 def main() -> None:
@@ -274,10 +541,12 @@ def main() -> None:
     parser.add_argument("--truth", type=int, default=100_000)
     parser.add_argument("--seed", type=int, default=4004)
     parser.add_argument("--workers", type=int, default=max(1, min(4, (os.cpu_count() or 2) - 1)))
+    parser.add_argument("--costs", action="store_true", help="also score the signals against large cost errors")
+    parser.add_argument("--held-out", action="store_true", help="tune rules on all worlds but one and score them on it")
     parser.add_argument("--output", default=None)
     args = parser.parse_args()
     start = time.time()
-    report = run(args.sizes, args.catalogs, args.repeats, args.truth, args.seed, args.workers)
+    report = run(args.sizes, args.catalogs, args.repeats, args.truth, args.seed, args.workers, args.costs, args.held_out)
     report += f"\nFinished in {time.time() - start:.0f} s with seed {args.seed}.\n"
     print(report)
     if args.output:
