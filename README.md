@@ -313,6 +313,23 @@ Outside a simulator there is no true value to compare with. `python -m recarena.
 python -m recarena.warning_signs --catalogs 3 --sizes 1000 5000 --repeats 40 --truth 100000 --workers 4 --output results/warning_signs.md
 ```
 
+## Do 95% confidence intervals contain the true value? (#14)
+
+An estimate is only useful for a decision with an honest range around it. `recarena.intervals` builds five kinds of 95% interval from the logged sessions, without refitting anything: the normal interval (the central limit theorem for IPS, PDIS and DR, the delta method for SNIPS and SNPDIS), the percentile and studentized bootstraps, the empirical Bernstein bound (Maurer and Pontil 2009, using the range seen in the logs, so a heuristic rather than a guarantee), and the effective sample size correction of Jeunen et al. (RecSys 2024) for IPS and SNIPS. Direct gets no interval (see #22). `python -m recarena.coverage` checks how often each interval contains the true reward and cost in the four stress test worlds, and how wide it is. Full tables are in [`results/coverage.md`](results/coverage.md). What it found, with 5 catalogs and 500 logged datasets per world, catalog and size (200 for DR, at 1,000 and 5,000 sessions only), pooled over the four worlds, for rewards:
+
+- **On near targets every method is close to 95%.** The normal interval covered 93.8% to 95.2% for every estimator and size. The Bernstein bound covered 100%.
+- **On far targets the usual intervals miss most of the time, and more data barely helps.** The normal interval covered 31.1%, 35.8% and 38.0% for IPS at 1,000, 5,000 and 20,000 sessions, 33.1% to 37.6% for SNIPS, 60.4% to 63.2% for PDIS and 63.9% to 65.2% for SNPDIS.
+- **The misses are on one side.** At 5,000 sessions, IPS's normal interval lay entirely below the true value in 64.2% of far cases and entirely above it in 0.0%. For SNPDIS the shares were 33.3% and 1.5%. The intervals are centered too low, the bias described in "Why are the unbiased estimators low on far targets?" above, so widening them helps little.
+- **The fixes help only a little.** The studentized bootstrap reached 55.0% to 58.4% for IPS and 73.3% to 74.6% for PDIS and SNPDIS. The ESS correction reached 39.7% to 43.0% for IPS and 45.3% to 46.6% for SNIPS.
+- **The Bernstein bound covers by being very wide.** For IPS it covered 76.4% to 86.2% of far cases, with a median width of about 300% of the true value at 5,000 sessions, against 54% for the normal interval.
+- **DR's normal interval held up:** 93.7% and 93.8% on far targets, with a median width of 46% of the true value at 5,000 sessions. By scenario it ranged from 90.4% (uninformed model) to 95.9% (hidden item appeal).
+
+**Limits:** one logging policy, one seed, and DR at two sizes only. Datasets from the same catalog share a true value, so the coverage standard errors (about 1 point per cell) are a little optimistic. Widths are medians over cells. This run took about 3.5 hours spread over GitHub Actions runners ([`.github/workflows/coverage.yml`](.github/workflows/coverage.yml), started by pushing a tag named `coverage-run-*`); on one machine the same command resumes from saved parts if it is interrupted. Reproduce with:
+
+```bash
+python -m recarena.coverage --sizes 1000 5000 20000 --catalogs 5 --repeats 500 --truth 500000 --resamples 500 --dr-repeats 200 --dr-sizes 1000 5000 --seed 14 --output-dir results/coverage-run
+```
+
 ## How it's tested
 
 The tests compare the simulator with values worked out by hand from every possible slate, check the estimators against hand-calculated answers, and confirm that doubly robust stays unbiased even with a deliberately wrong model.
