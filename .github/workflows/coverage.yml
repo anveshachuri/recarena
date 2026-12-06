@@ -1,0 +1,105 @@
+name: coverage experiment (#14)
+
+# Runs `python -m recarena.coverage` spread over many runners: one job per truth part and
+# per estimate part, then one job that combines them into the report. Start it by pushing
+# a tag named coverage-run-<anything>, or from the Actions tab. It never runs on ordinary
+# pushes or pull requests.
+
+on:
+  push:
+    tags: ["coverage-run-*"]
+  workflow_dispatch:
+
+env:
+  ARGS: >-
+    --sizes 1000 5000 20000 --catalogs 5 --repeats 500 --truth 500000 --resamples 500
+    --dr-repeats 200 --dr-sizes 1000 5000 --seed 14 --workers 4 --output-dir out
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      truth: ${{ steps.parts.outputs.truth }}
+      estimate: ${{ steps.parts.outputs.estimate }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e .
+      - id: parts
+        run: |
+          python -m recarena.coverage $ARGS --list-parts > parts.json
+          echo "truth=$(python -c 'import json; print(json.dumps(json.load(open("parts.json"))["truth"]))')" >> "$GITHUB_OUTPUT"
+          echo "estimate=$(python -c 'import json; print(json.dumps(json.load(open("parts.json"))["estimate"]))')" >> "$GITHUB_OUTPUT"
+
+  truth:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.plan.outputs.truth) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e .
+      - run: python -m recarena.coverage $ARGS --truth-part ${{ matrix.part }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: truth-${{ matrix.part }}
+          path: out/truth/
+          retention-days: 30
+
+  estimate:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.plan.outputs.estimate) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e .
+      - run: python -m recarena.coverage $ARGS --part ${{ matrix.part }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.part }}
+          path: out/blocks/
+          retention-days: 30
+
+  summarize:
+    needs: [truth, estimate]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e .
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: truth-*
+          path: out/truth
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: out/blocks
+          merge-multiple: true
+      # fails if any part is missing, rather than computing it here
+      - run: python -m recarena.coverage $ARGS --no-compute | tee out/report.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-results
+          path: out/
+          retention-days: 90
