@@ -328,6 +328,8 @@ python -m recarena.warning_signs --catalogs 3 --sizes 1000 5000 --repeats 40 --t
 python -m recarena.warning_signs --catalogs 6 --sizes 1000 5000 --repeats 30 --truth 100000 --workers 4 --costs --held-out --output results/warning_signs.md
 ```
 
+**Summary for the paper.** [`results/warning_signs_summary.md`](results/warning_signs_summary.md) puts the second run's far-target results in one table, with the negative results, what did not run, and the open question of whether the same signals warn when a confidence interval misses (not tested). It quotes only numbers from the two generated reports, and a test checks that.
+
 ## Do 95% confidence intervals contain the true value? (#14)
 
 An estimate is only useful for a decision with an honest range around it. `recarena.intervals` builds five kinds of 95% interval from the logged sessions, without refitting anything: the normal interval (the central limit theorem for IPS, PDIS and DR, the delta method for SNIPS and SNPDIS), the percentile and studentized bootstraps, the empirical Bernstein bound (Maurer and Pontil 2009, using the range seen in the logs, so a heuristic rather than a guarantee), and the effective sample size correction of Jeunen et al. (RecSys 2024) for IPS and SNIPS. Direct gets no interval (see #22). `python -m recarena.coverage` checks how often each interval contains the true reward and cost in the four stress test worlds, and how wide it is. Full tables are in [`results/coverage.md`](results/coverage.md). What it found, with 5 catalogs and 500 logged datasets per world, catalog and size (200 for DR, at 1,000 and 5,000 sessions only), pooled over the four worlds, for rewards:
