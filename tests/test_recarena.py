@@ -1928,3 +1928,20 @@ def test_warning_signs_costs_and_held_out_sections_extend_the_report():
     assert "## Costs" in full and "### AUC for DR's cost" in full
     assert "## Held-out worlds (rewards, far targets)" in full and "## Held-out worlds (costs, far targets)" in full
     assert "| combined, held out |" in full and "| appeal 1, annoyance 0.3 |" in full
+
+
+def test_warning_signs_summary_only_quotes_numbers_from_the_generated_reports():
+    # results/warning_signs_summary.md is written by hand; every AUC-style number in it
+    # (with its standard error when one is given) must appear in a generated report.
+    import re
+    from pathlib import Path
+
+    results = Path(__file__).resolve().parents[1] / "results"
+    summary = (results / "warning_signs_summary.md").read_text(encoding="utf-8")
+    sources = "\n".join(
+        (results / name).read_text(encoding="utf-8") for name in ("warning_signs.md", "warning_signs_first_run.md")
+    )
+    quoted = re.findall(r"\d\.\d\d(?: ± \d\.\d\d)?", summary)
+    assert len(quoted) > 50
+    missing = sorted({number for number in quoted if number not in sources})
+    assert not missing, missing
