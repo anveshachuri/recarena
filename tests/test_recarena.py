@@ -1839,3 +1839,92 @@ def test_warning_signs_report_runs_and_is_reproducible():
     assert "| score test statistic above 7.81473 |" in report
     assert "fired on" in report and "of 10 datasets" in report
     assert report == run([60], catalogs=1, repeats=2, truth_runs=500, seed=0, workers=2)
+
+
+def test_logistic_fit_recovers_known_coefficients():
+    from recarena.warning_signs import fit_logistic
+
+    rng = np.random.default_rng(11)
+    n = 20_000
+    x = rng.normal(2.0, 3.0, size=(n, 1))
+    y = rng.random(n) < 1 / (1 + np.exp(-(-1.0 + 0.5 * x[:, 0])))
+    score = fit_logistic(x, y, ridge=0.0)
+    # On standardized features the true coefficients are (-1 + 0.5 * mean, 0.5 * sd).
+    mean, sd = x.mean(), x.std()
+    truth = np.array([-1.0 + 0.5 * mean, 0.5 * sd])
+    z = np.column_stack([np.ones(n), (x[:, 0] - mean) / sd])
+    p = 1 / (1 + np.exp(-z @ score.beta))
+    se = np.sqrt(np.diag(np.linalg.inv((z * (p * (1 - p))[:, None]).T @ z)))
+    assert np.all(np.abs(score.beta - truth) < 4 * se)
+    # At the fitted coefficients the gradient of the log likelihood is zero.
+    assert np.abs(z.T @ (p - y)).max() < 1e-6 * n
+    # The scoring function is the fitted log odds.
+    assert score(np.array([[mean]]))[0] == pytest.approx(score.beta[0])
+
+
+def test_catching_threshold_by_hand():
+    from recarena.warning_signs import catching_threshold
+
+    scores = np.array([5.0, 1.0, 4.0, 2.0, 3.0, 9.0])
+    large = np.array([True, True, True, True, True, False])
+    # Warning at 2 or above catches 4 of the 5 large errors, the fewest that reach 80%.
+    assert catching_threshold(scores, large, 0.8) == 2.0
+    assert catching_threshold(scores, large, 1.0) == 1.0
+    assert catching_threshold(scores, large, 0.2) == 5.0
+    assert catching_threshold(scores, np.zeros(6, dtype=bool)) == float("inf")
+
+
+def test_held_out_rules_never_see_the_world_they_are_scored_on():
+    from recarena.warning_signs import held_out
+
+    rng = np.random.default_rng(12)
+    n = 400
+    worlds = np.repeat(np.arange(4), n // 4)
+    x = rng.normal(size=(n, 3))
+    large = rng.random(n) < 1 / (1 + np.exp(-x[:, 0]))
+    flipped = large.copy()
+    flipped[worlds == 0] = ~flipped[worlds == 0]
+    for combined, features in ((True, x), (False, x[:, 0])):
+        score, warn = held_out(features, large, worlds, combined)
+        score2, warn2 = held_out(features, flipped, worlds, combined)
+        # Changing world 0's outcomes leaves its held-out scores and warnings alone...
+        assert np.array_equal(score[worlds == 0], score2[worlds == 0])
+        assert np.array_equal(warn[worlds == 0], warn2[worlds == 0])
+        # ...but changes the rules tuned on it for the other worlds.
+        assert not np.array_equal(warn[worlds != 0], warn2[worlds != 0])
+
+
+def test_within_world_auc_ignores_a_signal_that_only_tells_worlds_apart():
+    from recarena.warning_signs import auc, within_world_auc
+
+    rng = np.random.default_rng(13)
+    worlds = np.repeat(np.arange(4), 500)
+    # Large errors are more common in later worlds, and the signal is just the world.
+    large = rng.random(len(worlds)) < 0.2 + 0.2 * worlds
+    signal = worlds.astype(float)
+    assert auc(signal, large) > 0.65
+    assert within_world_auc(signal, large, worlds) == 0.5
+
+
+def test_cost_estimates_leave_the_reward_results_unchanged():
+    from recarena.stress import SCENARIOS
+    from recarena.warning_signs import estimate_job
+
+    seed = np.random.SeedSequence(5)
+    _, rewards_only = estimate_job((SCENARIOS[2], 0, 80, seed))
+    _, with_costs = estimate_job((SCENARIOS[2], 0, 80, seed, True))
+    for p, (estimates, sig) in rewards_only.items():
+        assert with_costs[p][0] == estimates and with_costs[p][1] == sig
+        assert set(with_costs[p][2]) == set(estimates)
+        assert with_costs[p][3]["mean_weight"] == sig["mean_weight"]
+
+
+def test_warning_signs_costs_and_held_out_sections_extend_the_report():
+    from recarena.warning_signs import run
+
+    base = run([60], catalogs=1, repeats=2, truth_runs=500, seed=0, workers=1)
+    full = run([60], catalogs=1, repeats=2, truth_runs=500, seed=0, workers=1, costs=True, held_out_worlds=True)
+    assert full.startswith(base)
+    assert "## Costs" in full and "### AUC for DR's cost" in full
+    assert "## Held-out worlds (rewards, far targets)" in full and "## Held-out worlds (costs, far targets)" in full
+    assert "| combined, held out |" in full and "| appeal 1, annoyance 0.3 |" in full
