@@ -33,6 +33,7 @@ The full stress test takes a long time. Don't run it unless the task needs it.
 | `src/recarena/late_steps.py` | Per-decision error split by step, and discounting against truncating the session (#31) |
 | `src/recarena/intervals.py` | Confidence intervals for the estimators: normal, bootstraps, empirical Bernstein, ESS-corrected (#14) |
 | `src/recarena/coverage.py` | How often those intervals contain the true value; splits into parts for GitHub Actions and resumes after an interruption (#14) |
+| `src/recarena/snpdis_bias.py` | How fast SNPDIS's far target bias shrinks and what it does to its interval, from a saved coverage run (#35) |
 | `src/recarena/pick.py` | Picking a policy under a budget from logs, and how often the pick breaks it (#33) |
 | `tests/test_recarena.py` | Hand calculations and statistical checks |
 
