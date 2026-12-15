@@ -336,7 +336,7 @@ An estimate is only useful for a decision with an honest range around it. `recar
 
 - **On near targets every method is close to 95%.** The normal interval covered 93.8% to 95.2% for every estimator and size. The Bernstein bound covered 100%.
 - **On far targets the usual intervals miss most of the time, and more data helps only slowly.** The normal interval covered 31.1%, 35.8% and 38.0% for IPS at 1,000, 5,000 and 20,000 sessions, 33.1% to 37.6% for SNIPS, 60.4% to 63.2% for PDIS and 63.9% to 65.2% for SNPDIS. Twenty times more data raised coverage by 6.9 points for IPS and 1.1 for SNPDIS.
-- **The misses are on one side.** At 5,000 sessions, IPS's normal interval lay entirely below the true value in 64.2% of far cases and entirely above it in 0.0%. For SNPDIS the shares were 33.3% and 1.5%. The intervals are centered too low, the bias described in "Why are the unbiased estimators low on far targets?" above, so widening them helps little.
+- **The misses are on one side.** At 5,000 sessions, IPS's normal interval lay entirely below the true value in 64.2% of far cases and entirely above it in 0.0%. For SNPDIS the shares were 33.3% and 1.5%. Both the center and the width are to blame: for SNPDIS's rewards the width turned out to matter more (see #35 below).
 - **The fixes help only a little.** The studentized bootstrap reached 55.0% to 58.4% for IPS and 73.3% to 74.6% for PDIS and SNPDIS. The ESS correction reached 39.7% to 43.0% for IPS and 45.3% to 46.6% for SNIPS.
 - **The Bernstein bound covers by being very wide.** For IPS it covered 76.4% to 86.2% of far cases, with a median width of about 300% of the true value at 5,000 sessions, against 54% for the normal interval.
 - **DR's normal interval held up:** 93.7% and 93.8% on far targets, with a median width of 46% of the true value at 5,000 sessions. By scenario it ranged from 90.4% (uninformed model) to 95.9% (hidden item appeal).
@@ -345,6 +345,23 @@ An estimate is only useful for a decision with an honest range around it. `recar
 
 ```bash
 python -m recarena.coverage --sizes 1000 5000 20000 --catalogs 5 --repeats 500 --truth 500000 --resamples 500 --dr-repeats 200 --dr-sizes 1000 5000 --seed 14 --output-dir results/coverage-run
+```
+
+## How fast does SNPDIS's far target bias shrink? (#35)
+
+SNPDIS divides by the weights it saw, which makes it steadier than PDIS but biased. `python -m recarena.snpdis_bias` runs no new simulation: it reads the datasets saved by the coverage run above and measures SNPDIS's bias, the actual spread of its estimates, and the standard error its normal interval reports. Full tables are in [`results/snpdis_bias.md`](results/snpdis_bias.md). What it found on the two far targets in the four stress test worlds, with 2,500 logged datasets per cell (5 catalogs, 500 each):
+
+- **The bias is not small next to the standard error at these sizes.** SNPDIS's reward bias was -4.5% to -12.2% of the true value at 1,000 sessions and still -1.9% to -6.9% at 20,000, which is 0.22 to 0.90 of the standard error it reports. For costs it was -11.9% to -25.2% and -5.3% to -14.7%, or 0.90 to 3.60 standard errors. On near targets no bias was larger than 0.21%.
+- **It shrinks far more slowly than 1/n.** Between 1,000 and 20,000 sessions it fell about like n^-0.2 to n^-0.3 (fitted rates -0.19 to -0.32 for rewards and -0.18 to -0.28 for costs, each ± 0.06 or less), where the textbook rate for a ratio of means is -1.
+- **More data doesn't make coverage worse, because the spread shrinks even more slowly.** Its fitted rates were -0.08 to -0.22, where -0.5 is usual. So the bias fell from 0.38 to 0.28 of the spread for rewards and from 1.02 to 0.72 for costs, averaged over worlds and targets.
+- **For rewards, the width loses more coverage than the bias.** The reported standard error was only 0.49 to 0.64 of the actual spread. At 5,000 sessions the normal interval covered 65.2% of the time. Removing the average error raised that to 78.3%, and using the actual spread as the standard error raised it to 96.3%. For costs both matter: 44.5% became 74.5% and 86.0%, and 95.6% with both. These corrections need the truth, so they explain the misses and are not a method you can use.
+- **The low estimates are also the ones that look most certain.** An estimate's error and its reported standard error had a correlation of 0.67 to 0.90, which helps explain why the misses are nearly all on the low side.
+- **It comes from later steps.** In [`results/late_steps.md`](results/late_steps.md) (#31), steps 1 to 5 added at most 1.4% of the true value to SNPDIS's reward error at any size.
+
+**Limits:** each rate is fitted to only three sizes and need not hold beyond 20,000 sessions. One logging policy: the only numbers for a 10% uniform mixture are in #31's smaller run (120 datasets per row), which is too noisy to say whether mixing changes the rate. The step split comes from that run too. Reproduce with the coverage command above, then:
+
+```bash
+python -m recarena.snpdis_bias --coverage-dir results/coverage-run --output results/snpdis_bias.md
 ```
 
 ## How it's tested
