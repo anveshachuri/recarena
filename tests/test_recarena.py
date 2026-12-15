@@ -1841,6 +1841,20 @@ def test_warning_signs_report_runs_and_is_reproducible():
     assert report == run([60], catalogs=1, repeats=2, truth_runs=500, seed=0, workers=2)
 
 
+def test_warning_signs_header_matches_costs_flag():
+    from recarena.warning_signs import run
+
+    with_costs = run(
+        [60], catalogs=1, repeats=2, truth_runs=500, seed=0, workers=1, costs=True
+    )
+    assert "Rewards, then costs in the sections below." in with_costs
+    assert "Rewards only." not in with_costs
+    without_costs = run(
+        [60], catalogs=1, repeats=2, truth_runs=500, seed=0, workers=1, costs=False
+    )
+    assert "Rewards only." in without_costs
+
+
 def test_logistic_fit_recovers_known_coefficients():
     from recarena.warning_signs import fit_logistic
 
