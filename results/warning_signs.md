@@ -1,4 +1,4 @@
-All 5 stress test scenarios, 6 catalogs, 30 logged datasets per scenario, catalog and size from the default logging policy. Near targets: same as logging, slightly different, more personalized. Far targets: pushes sponsored, much greedier. Rewards only. Truth from 100,000 sessions per policy, catalog and world (its standard error is at most 0.39% of the true value). A large error is one above 10% of the true value.
+All 5 stress test scenarios, 6 catalogs, 30 logged datasets per scenario, catalog and size from the default logging policy. Near targets: same as logging, slightly different, more personalized. Far targets: pushes sponsored, much greedier. Rewards, then costs in the sections below. Truth from 100,000 sessions per policy, catalog and world (its standard error is at most 0.39% of the true value). A large error is one above 10% of the true value.
 
 ± is a standard error from 200 bootstrap resamples of the logged datasets (each dataset keeps all its targets). It doesn't include the variation between catalogs, and with 6 catalogs that variation is not well measured.
 
