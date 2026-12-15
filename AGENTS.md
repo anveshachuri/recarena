@@ -24,6 +24,7 @@ The full stress test takes a long time. Don't run it unless the task needs it.
 | `src/recarena/benchmark.py`, `stress.py` | Scoring estimators against true values |
 | `src/recarena/exploration.py` | How the logging policy's exploration level changes estimator error (#17) |
 | `src/recarena/slate_estimators.py` | Slate-aware estimators (cascade, independent IPS) against plain per-decision IS, for rewards and costs (#13, #27) |
+| `src/recarena/independent_ips_bias.py` | Independent IPS's reward bias in one-step sessions, computed without importance weights, and where it outweighs the variance saved (#38) |
 | `src/recarena/linked_appeal.py` | Hidden appeal linked to quality or sponsorship (#9) |
 | `src/recarena/propensity_error.py` | Estimators when the logged probabilities are slightly wrong or fitted from the logs (#20) |
 | `src/recarena/propensity_check.py` | Which probe policies make the wrong-probability check reliable, including a score test (#29) |
