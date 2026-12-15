@@ -1938,7 +1938,7 @@ def test_warning_signs_costs_and_held_out_sections_extend_the_report():
 
     base = run([60], catalogs=1, repeats=2, truth_runs=500, seed=0, workers=1)
     full = run([60], catalogs=1, repeats=2, truth_runs=500, seed=0, workers=1, costs=True, held_out_worlds=True)
-    assert full.startswith(base)
+    assert full.replace("Rewards, then costs in the sections below. ", "Rewards only. ", 1).startswith(base)
     assert "## Costs" in full and "### AUC for DR's cost" in full
     assert "## Held-out worlds (rewards, far targets)" in full and "## Held-out worlds (costs, far targets)" in full
     assert "| combined, held out |" in full and "| appeal 1, annoyance 0.3 |" in full
