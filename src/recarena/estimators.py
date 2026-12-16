@@ -485,13 +485,51 @@ def _independent_ips(task: EstimationTask) -> Estimate:
     """
     values = task.discounted_slot_values
     ratios = slot_ratios(task.data, task.target, values != 0)
+    return _mean_estimate(np.sum(_earlier_steps_weights(task)[:, :, None] * ratios * values, axis=(1, 2)))
+
+
+def _earlier_steps_weights(task: EstimationTask) -> np.ndarray:
+    """Product of the full slate ratios of the steps before each step. Shape (n, horizon)."""
     before = np.cumprod(task.ratios, axis=1)
-    before = np.concatenate([np.ones((task.data.n, 1)), before[:, :-1]], axis=1)
-    return _mean_estimate(np.sum(before[:, :, None] * ratios * values, axis=(1, 2)))
+    return np.concatenate([np.ones((task.data.n, 1)), before[:, :-1]], axis=1)
+
+
+def _sn_independent_ips(task: EstimationTask) -> Estimate:
+    """IndependentIPS with normalized weights for each step and slot, like ``SNCascadePDIS``.
+
+    The weight of slot ``j`` at step ``t`` is the earlier steps' full slate ratios times the
+    slot ratio, and the denominator is the sum of those weights over sessions. So every
+    active slot needs its slot probability, not only those whose value isn't zero: compute
+    them with ``with_slot_log_prob(data, policy)``.
+    """
+    values = task.discounted_slot_values
+    weights = _earlier_steps_weights(task)[:, :, None] * slot_ratios(task.data, task.target)
+    cell_values = np.sum(weights * values, axis=0) / np.sum(weights, axis=0)
+    # Delta method: each (step, slot) is a ratio of means.
+    influence = np.sum(weights * (values - cell_values) / weights.mean(axis=0), axis=(1, 2))
+    return Estimate(float(cell_values.sum()), influence)
+
+
+def _step_sn_independent_ips(task: EstimationTask) -> Estimate:
+    """IndependentIPS with only the earlier steps' full slate weights normalized, step by step.
+
+    Step ``t``'s term is divided by the mean over sessions of the earlier steps' full slate
+    weights, which is 1 at step 0. The slot ratios are left as they are (each averages 1
+    under the logging policy), so it needs slot probabilities only where a value isn't
+    zero, as ``IndependentIPS`` does. In one-step sessions it equals ``IndependentIPS``.
+    """
+    values = task.discounted_slot_values
+    ratios = slot_ratios(task.data, task.target, values != 0)
+    before = _earlier_steps_weights(task)
+    terms = before * np.sum(ratios * values, axis=2)
+    step_values = terms.sum(axis=0) / before.sum(axis=0)
+    # Delta method, step by step: each step is a ratio of means.
+    influence = np.sum((terms - before * step_values) / before.mean(axis=0), axis=1)
+    return Estimate(float(step_values.sum()), influence)
 
 
 ESTIMATOR_NAMES = ("IPS", "SNIPS", "PDIS", "SNPDIS", "Direct", "DR")
-SLATE_AWARE_NAMES = ("CascadePDIS", "SNCascadePDIS", "IndependentIPS")
+SLATE_AWARE_NAMES = ("CascadePDIS", "SNCascadePDIS", "IndependentIPS", "SNIndependentIPS", "StepSNIndependentIPS")
 
 _BUILT_IN: dict[str, Estimator] = {
     "IPS": _ips,
@@ -506,6 +544,8 @@ _SLATE_AWARE: dict[str, Estimator] = {
     "CascadePDIS": _cascade_pdis,
     "SNCascadePDIS": _sn_cascade_pdis,
     "IndependentIPS": _independent_ips,
+    "SNIndependentIPS": _sn_independent_ips,
+    "StepSNIndependentIPS": _step_sn_independent_ips,
 }
 _REGISTRY: dict[str, Estimator] = {**_BUILT_IN, **_SLATE_AWARE}
 
