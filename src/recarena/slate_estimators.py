@@ -1,4 +1,4 @@
-"""Do slate-aware estimators help, and where? (issues #13 and #27)
+"""Do slate-aware estimators help, and where? (issues #13, #27 and #39)
 
 Scores the cascade estimators and independent IPS against plain per-decision importance
 sampling across slate sizes, session lengths and the usual five target policies, for
@@ -24,7 +24,7 @@ from .estimators import estimate_all
 from .policies import SoftmaxPolicy
 from .simulator import Catalog, SimConfig
 
-NAMES = ("PDIS", "SNPDIS", "CascadePDIS", "SNCascadePDIS", "IndependentIPS")
+NAMES = ("PDIS", "SNPDIS", "CascadePDIS", "SNCascadePDIS", "IndependentIPS", "SNIndependentIPS", "StepSNIndependentIPS")
 OUTCOMES = ("reward", "cost")
 
 
@@ -48,9 +48,10 @@ def estimate_job(job):
     rng = np.random.default_rng(seed)
     behavior = SoftmaxPolicy(catalog, "logging")
     data = collect(config, catalog, behavior, n, rng)
-    # Independent IPS only needs slot probabilities where a slot paid off or added cost.
-    # Computing them draws no random numbers, so the other estimates are unchanged.
-    data = with_slot_log_prob(data, behavior, (data.slot_rewards != 0) | (data.slot_costs != 0))
+    # SNIndependentIPS normalizes over every active slot, so it needs every slot's probability
+    # (IndependentIPS only uses those where a slot paid off or added cost). Computing them
+    # draws no random numbers, so the other estimates are unchanged.
+    data = with_slot_log_prob(data, behavior)
     out = {
         p.name: {
             "reward": estimate_all(data, data.rewards, p, config.examine_decay, rng, estimators=NAMES),
@@ -113,6 +114,10 @@ def run(slate_sizes: list[int], horizons: list[int], sizes: list[int], repeats: 
         "slate. That assumes a slot's value depends only on its own item. Here that holds for costs within a step "
         "(a slot adds cost only if its own item is sponsored), so costs are the control, and fails for rewards, "
         "because a slot's reward depends on whether the user clicked above it.",
+        "",
+        "SNIndependentIPS normalizes IndependentIPS's weights for each step and slot, as SNCascadePDIS does. "
+        "StepSNIndependentIPS only normalizes the earlier steps' full slate weights, step by step, and leaves the "
+        "slot ratios as they are, so in one-step sessions it is the same as IndependentIPS.",
         "",
     ]
     for outcome in OUTCOMES:

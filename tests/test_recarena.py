@@ -894,7 +894,10 @@ def test_slate_estimator_experiment_runs_and_reports_every_world():
     report = run([2, 3], [1, 2], [100], 2, 2000, 1, 1)
     for k, h in [(2, 1), (2, 2), (3, 1), (3, 2)]:
         assert f"### Slates of {k}, sessions up to {h} steps, 100 sessions logged" in report
-    assert "| Target policy | PDIS | SNPDIS | CascadePDIS | SNCascadePDIS | IndependentIPS |" in report
+    assert (
+        "| Target policy | PDIS | SNPDIS | CascadePDIS | SNCascadePDIS | IndependentIPS | SNIndependentIPS "
+        "| StepSNIndependentIPS |" in report
+    )
     assert "## Cost bias" in report and "## True values (cost)" in report
 
 
@@ -1558,6 +1561,102 @@ def test_independent_ips_recovers_multi_step_cost_truth():
         data, data.costs, target, SHORT.examine_decay, np.random.default_rng(0), estimators=["IndependentIPS"]
     )["IndependentIPS"]
     assert within(estimate.value, truth.cost, np.hypot(estimate.standard_error(), truth.cost_stderr))
+
+
+def handmade_independent_ratios():
+    """Slot ratios and full slate ratios of the handmade logs, by hand (issue #39)."""
+    catalog, behavior, target, data = handmade_independent_logs()
+
+    def softmax(policy):
+        w = np.exp(policy.quality_weight * catalog.quality)
+        return w / w.sum()
+
+    def in_slot(p, item, slot):
+        if slot == 0:
+            return p[item]
+        return sum(p[m] * p[item] / (1 - p[m]) for m in range(len(p)) if m != item)
+
+    def slate(p, items):
+        return p[items[0]] * p[items[1]] / (1 - p[items[0]])
+
+    pb, pt = softmax(behavior), softmax(target)
+    slot = np.array(
+        [[[in_slot(pt, i, j) / in_slot(pb, i, j) for j, i in enumerate(step)] for step in session] for session in data.slates]
+    )
+    whole = np.array([[slate(pt, step) / slate(pb, step) for step in session] for session in data.slates])
+    return catalog, behavior, target, with_slot_log_prob(data, behavior), slot, whole
+
+
+def test_sn_independent_ips_matches_hand_calculation():
+    catalog, behavior, target, data, r, w = handmade_independent_ratios()
+    v = data.slot_rewards
+    # Weight of slot j at step t: full slate ratio of step one (for step two only) times the slot ratio.
+    weights = np.stack([r[:, 0], w[:, :1] * r[:, 1]], axis=1)
+    # Cells with a value: (step one, slot two), (step two, slot one), (step two, slot two).
+    c01 = weights[0, 0, 1] * 0.5 / weights[:, 0, 1].sum()
+    c10 = weights[0, 1, 0] * 0.25 / weights[:, 1, 0].sum()
+    c11 = weights[1, 1, 1] * 1.0 / weights[:, 1, 1].sum()
+    cells = np.zeros((2, 2))
+    cells[0, 1], cells[1, 0], cells[1, 1] = c01, c10, c11
+    influence = [np.sum(weights[s] * (v[s] - cells) / weights.mean(axis=0)) for s in range(2)]
+    result = estimate_all_detailed(
+        data, data.rewards, target, SMALL.examine_decay, np.random.default_rng(0), estimators=["SNIndependentIPS"]
+    )["SNIndependentIPS"]
+    assert result.value == pytest.approx(c01 + c10 + c11)
+    assert result.influence == pytest.approx(influence)
+
+
+def test_step_sn_independent_ips_matches_hand_calculation():
+    catalog, behavior, target, data, r, w = handmade_independent_ratios()
+    # Step one: the earlier steps' weight is 1, so it is the plain mean of the slot-weighted values.
+    step_one = 0.5 * r[0, 0, 1] / 2
+    # Step two: session one's 0.25 in slot one and session two's 1.0 in slot two, each times its
+    # session's step one slate ratio, over the sum of those slate ratios.
+    terms = np.array([w[0, 0] * r[0, 1, 0] * 0.25, w[1, 0] * r[1, 1, 1] * 1.0])
+    step_two = terms.sum() / w[:, 0].sum()
+    first = np.array([0.5 * r[0, 0, 1], 0.0])
+    influence = (first - step_one) + (terms - w[:, 0] * step_two) / w[:, 0].mean()
+    result = estimate_all_detailed(
+        data, data.rewards, target, SMALL.examine_decay, np.random.default_rng(0), estimators=["StepSNIndependentIPS"]
+    )["StepSNIndependentIPS"]
+    assert result.value == pytest.approx(step_one + step_two)
+    assert result.influence == pytest.approx(influence)
+
+
+def test_step_sn_independent_ips_is_independent_ips_in_one_step_sessions():
+    catalog = Catalog.generate(SMALL)
+    behavior = SoftmaxPolicy(catalog)
+    target = SoftmaxPolicy(catalog, quality_weight=2.0)
+    data = collect(SMALL, catalog, behavior, 2000, np.random.default_rng(51))
+    data = with_slot_log_prob(data, behavior, data.slot_rewards != 0)
+    names = ["IndependentIPS", "StepSNIndependentIPS"]
+    results = estimate_all_detailed(data, data.rewards, target, SMALL.examine_decay, np.random.default_rng(0), estimators=names)
+    assert results["StepSNIndependentIPS"].value == pytest.approx(results["IndependentIPS"].value)
+    assert results["StepSNIndependentIPS"].influence == pytest.approx(results["IndependentIPS"].influence)
+
+
+def test_sn_independent_ips_needs_every_slot_probability():
+    catalog, behavior, target, bare = handmade_independent_logs()
+    rng = np.random.default_rng(0)
+    enough_for_plain = with_slot_log_prob(bare, behavior, bare.slot_rewards != 0)
+    with pytest.raises(ValueError, match="missing for some slots"):
+        estimate_all(enough_for_plain, enough_for_plain.rewards, target, 1.0, rng, estimators=["SNIndependentIPS"])
+    # The step-normalized version doesn't.
+    estimate_all(enough_for_plain, enough_for_plain.rewards, target, 1.0, rng, estimators=["StepSNIndependentIPS"])
+
+
+def test_normalized_independent_ips_recover_multi_step_cost_truth():
+    """Both normalized versions are consistent for costs, where independent IPS's assumption holds."""
+    catalog = Catalog.generate(SHORT)
+    behavior = SoftmaxPolicy(catalog)
+    target = SoftmaxPolicy(catalog, history_weight=2.0, quality_weight=1.5, sponsored_weight=1.0)
+    truth = true_value(SHORT, catalog, target, 300_000, np.random.default_rng(48))
+    data = with_slot_log_prob(collect(SHORT, catalog, behavior, 100_000, np.random.default_rng(52)), behavior)
+    names = ["SNIndependentIPS", "StepSNIndependentIPS"]
+    results = estimate_all_detailed(data, data.costs, target, SHORT.examine_decay, np.random.default_rng(0), estimators=names)
+    for name in names:
+        estimate = results[name]
+        assert within(estimate.value, truth.cost, np.hypot(estimate.standard_error(), truth.cost_stderr)), name
 
 
 def test_independent_ips_is_biased_for_cascade_rewards():
