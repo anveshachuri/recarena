@@ -184,6 +184,20 @@ The slot probabilities of a Plackett-Luce slate are computed with quadrature and
 python -m recarena.slate_estimators --slate-sizes 2 3 5 --horizons 1 20 --sizes 1000 5000 --repeats 50 --truth 200000 --workers 4 --output results/independent_ips.md
 ```
 
+### How big is that bias without sampling noise? (#38)
+
+In a one-step session the expected value of IndependentIPS can be computed without importance weights: it is the sum over slots j and items i of the target's chance of item i in slot j times the logging policy's mean reward in slot j given item i there, and the truth uses the target's own mean. `python -m recarena.independent_ips_bias` estimates both from users and slates drawn from each policy, shares the users between the policies so their noise cancels in the difference, and also works out each estimator's per-session variance, so it gives the RMSE at any number of logged sessions. Full tables are in [`results/independent_ips_bias.md`](results/independent_ips_bias.md). What it found, with 1,000,000 users per slate size (shares of the true value, ± standard error from 20 batches):
+
+- **The bias is too small to resolve for every target and slate size tried.** That includes four targets further out than the usual five: "pushes sponsored hard" and three that ignore or prefer low quality items. Every estimate was between -0.07% and +0.16% of the true value, with standard errors of 0.04 to 0.09 points, and none is more than 2.2 standard errors from zero. The two targets that prefer low quality items lean positive at every slate size (+0.07% to +0.16%), so a real bias of about 0.1% there is possible. The handmade 4-item test catalog does show a clear bias, so the effect is real; with 50 items, which item sits in slot j hardly changes what is above it.
+- **So the variance it saves wins at any realistic sample size.** For "pushes sponsored" and "much greedier" it would take over 340,000 logged sessions before the bias could outweigh the variance saved, and the smallest such bound for a target where it saves variance was over 40,000 sessions ("ignores quality", slates of 2). These are lower bounds, since the bias isn't resolved. Where the two estimators have the same variance (the targets close to the logging policy), that column means nothing.
+- **The computed RMSE matches #37's simulated one.** With slates of 5 and 5,000 sessions, IndependentIPS and CascadePDIS come out at 2.9% and 4.7% for "pushes sponsored" and 2.9% and 4.0% for "much greedier", against 3.0%, 4.7%, 2.9% and 4.3% from 50 simulated datasets.
+
+**Limits:** one-step sessions only; one catalog of 50 items, the default world and logging policy; targets are limited to ones the slot probability quadrature accepts, so very peaked targets weren't tried; the conditional means are ratios of batch sums, which adds a bias of order one over the number of times an item appears in a slot, at least a few hundred here. Reproduce with (about 4.5 minutes on one core):
+
+```bash
+python -m recarena.independent_ips_bias --slate-sizes 2 3 5 --users 1000000 --batches 20 --seed 4004 --output results/independent_ips_bias.md
+```
+
 ## What if hidden appeal follows what policies favor?
 
 In the stress test, hidden item appeal is unrelated to anything a policy scores. Two settings, both off by default, link it: `appeal_quality_link` sets the correlation between appeal and item quality (from -1 to 1), and `appeal_sponsored_shift` adds to the appeal of sponsored items. Both reuse the same random draws, so with both at 0 every catalog is unchanged. `python -m recarena.linked_appeal` scores every built-in estimator in six worlds with the informed model. Full tables are in [`results/linked_appeal.md`](results/linked_appeal.md). What it found, with 5,000 sessions and 100 logged datasets per cell over 5 catalogs (mean error as a share of the true value, ± Monte Carlo standard error):
