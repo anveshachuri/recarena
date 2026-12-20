@@ -32,6 +32,7 @@ The full stress test takes a long time. Don't run it unless the task needs it.
 | `src/recarena/weight_mass.py` | The mean session weight as a warning sign for far targets (#24) |
 | `src/recarena/warning_signs.py` | Whether signals from the logs alone (estimator disagreement, weight diagnostics, effective sample size, the score test) warn of a large error (#10) |
 | `src/recarena/late_steps.py` | Per-decision error split by step, and discounting against truncating the session (#31) |
+| `src/recarena/truncation.py` | Per-step signals from the logs that pick where to truncate a session, and what picking k from the data does to coverage (#43) |
 | `src/recarena/intervals.py` | Confidence intervals for the estimators: normal, bootstraps, empirical Bernstein, ESS-corrected (#14) |
 | `src/recarena/coverage.py` | How often those intervals contain the true value; splits into parts for GitHub Actions and resumes after an interruption (#14) |
 | `src/recarena/snpdis_bias.py` | How fast SNPDIS's far target bias shrinks and what it does to its interval, from a saved coverage run (#35) |
