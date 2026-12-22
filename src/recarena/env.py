@@ -14,6 +14,10 @@ class SlateRecEnv(gym.Env):
     The action is one item id per slot. A repeated item in a slate only counts once.
     ``info["cost"]`` reports the share of the slate that was sponsored, so constrained
     methods can treat it as a budget.
+
+    Reaching the horizon is a termination, not a truncation: the episode's
+    finite horizon is part of the task, so there are no later steps whose
+    value an agent should bootstrap.
     """
 
     metadata = {"render_modes": []}
@@ -38,5 +42,5 @@ class SlateRecEnv(gym.Env):
         slates = np.asarray(action, dtype=np.int64).reshape(1, -1)
         rewards, costs, alive = self._sim.step(slates)
         out_of_time = self._sim.step_index >= self.config.horizon
-        terminated = not alive[0] and not out_of_time
-        return self._sim.observe()[0], float(rewards[0]), terminated, out_of_time, {"cost": float(costs[0])}
+        terminated = not alive[0] or out_of_time
+        return self._sim.observe()[0], float(rewards[0]), terminated, False, {"cost": float(costs[0])}
