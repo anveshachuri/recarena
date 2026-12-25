@@ -305,11 +305,12 @@ def run(
     boot_rng = np.random.default_rng(boot_seed)
 
     groups = [(f"{'far' if far else 'near'}, {n:,}", far, n) for far in (False, True) for n in sizes]
+    scope = "Rewards, then costs in the sections below. " if costs else "Rewards only. "
     lines = [
         f"All {len(SCENARIOS)} stress test scenarios, {catalogs} catalogs, {repeats} logged datasets per scenario, "
         f"catalog and size from the default logging policy. Near targets: "
         f"{', '.join(p for p in targets if p not in FAR_TARGETS)}. Far targets: {', '.join(FAR_TARGETS)}. "
-        f"Rewards only. Truth from {truth_runs:,} sessions per policy, catalog and world (its standard error is at "
+        f"{scope}Truth from {truth_runs:,} sessions per policy, catalog and world (its standard error is at "
         f"most {100 * truth_se:.2f}% of the true value). A large error is one above {100 * LARGE_ERROR:.0f}% of "
         f"the true value.",
         "",
