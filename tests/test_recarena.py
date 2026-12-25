@@ -1689,6 +1689,70 @@ def test_pick_experiment_runs_and_true_costs_never_break_the_budget():
         assert len(rows) == 2 and all(line.split("|")[3].strip() == "0 ± 0%" for line in rows)
 
 
+def test_pick_split_halves_are_disjoint_and_cover_the_data():
+    from recarena.pick_split import halves
+
+    config = SimConfig(horizon=3)
+    catalog = Catalog.generate(config)
+    data = collect(config, catalog, SoftmaxPolicy(catalog, "logging"), 9, np.random.default_rng(0))
+    a, b = halves(data)
+    assert (a.n, b.n) == (4, 5)
+    np.testing.assert_array_equal(np.concatenate([a.rewards, b.rewards]), data.rewards)
+    np.testing.assert_array_equal(np.concatenate([a.costs, b.costs]), data.costs)
+    np.testing.assert_array_equal(np.concatenate([a.behavior_log_prob, b.behavior_log_prob]), data.behavior_log_prob)
+    with pytest.raises(ValueError):
+        halves(data.subset(np.arange(3)))
+
+
+def test_pick_split_correlation_by_hand():
+    from recarena.pick_split import correlation
+
+    assert correlation([1, 2, 3], [2, 4, 6]) == pytest.approx(1.0)
+    assert correlation([1, 2, 3], [3, 2, 1]) == pytest.approx(-1.0)
+    # x = (0, 1, 2, 3), y = (1, 0, 1, 0): cross products sum to -1, squares to 5 and 1.
+    assert correlation([0, 1, 2, 3], [1, 0, 1, 0]) == pytest.approx(-1 / np.sqrt(5))
+    assert np.isnan(correlation([1, 2], [1, 2]))  # Too few pairs.
+    assert np.isnan(correlation([1, 1, 1], [1, 2, 3]))  # One side constant.
+
+
+def test_pick_split_estimates_come_from_the_right_half():
+    from recarena.estimators import estimate_all_detailed
+    from recarena.pick import ESTIMATORS, candidate_policies, world
+    from recarena.pick_split import estimate_job, halves
+
+    seed = np.random.SeedSequence(5)
+    _, out = estimate_job((0, 40, seed))
+    config = world(0)
+    catalog = Catalog.generate(config)
+    rng = np.random.default_rng(seed)
+    data = collect(config, catalog, SoftmaxPolicy(catalog, "logging"), 40, rng)
+    a, b = halves(data)
+    p = candidate_policies(catalog)[-1]
+    reward_a = estimate_all_detailed(a, a.rewards, p, config.examine_decay, rng, estimators=ESTIMATORS)
+    cost_a = estimate_all_detailed(a, a.costs, p, config.examine_decay, rng, estimators=ESTIMATORS)
+    cost_b = estimate_all_detailed(b, b.costs, p, config.examine_decay, rng, estimators=ESTIMATORS)
+    for e in ESTIMATORS:
+        reward, cost = out[p.name][e]
+        assert reward == pytest.approx(reward_a[e].value)
+        assert cost["shared"] == pytest.approx((cost_a[e].value, cost_a[e].standard_error()))
+        assert cost["split"] == pytest.approx((cost_b[e].value, cost_b[e].standard_error()))
+        assert cost["shared"][0] != cost["split"][0]
+
+
+def test_pick_split_experiment_runs():
+    from recarena.pick import ESTIMATORS
+    from recarena.pick_split import run
+
+    report = run(catalogs=1, sizes=[100], repeats=4, truth_runs=500, seed=0, workers=1)
+    assert "## Correlation between reward and cost estimates" in report
+    assert "## Budget 2× the logging policy's cost, 100 sessions (50 per half)" in report
+    assert "## Budget 2.5× the logging policy's cost, 100 sessions (50 per half)" in report
+    for e in ESTIMATORS:
+        assert f"| 100 | {e} | " in report
+        assert f"| {e} | point |" in report
+        assert f"| {e} | 99% |" in report
+
+
 def test_benchmark_json_holds_settings_and_every_run(tmp_path):
     import json
 
