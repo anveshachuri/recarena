@@ -14,7 +14,7 @@ recarena is a simulator where the true answer is known. It runs each policy dire
 - **Slates:** users look down a list and stop at their first click, and they are less likely to look at lower slots.
 - **A Gymnasium environment**, `SlateRecEnv`, for training RL agents.
 - **Six estimators:** IPS, SNIPS, PDIS, SNPDIS, a direct method (fitted Q evaluation) and doubly robust.
-- **Three slate-aware estimators**, CascadePDIS, SNCascadePDIS and IndependentIPS, which you can ask for by name.
+- **Five slate-aware estimators**, CascadePDIS, SNCascadePDIS, IndependentIPS and its two normalized versions, SNIndependentIPS and StepSNIndependentIPS, which you can ask for by name.
 - **Budgets:** each step reports sponsored exposure as a cost, so you can test whether an estimator can tell if a policy stays within a budget.
 
 ## Quickstart
@@ -178,11 +178,20 @@ The slot probabilities of a Plackett-Luce slate are computed with quadrature and
 - **Costs behave as the control should.** With slates of 5 in one-step sessions its average cost error was -0.3% ± 0.2 for both far targets, with RMSE 1.3% and 1.8% against 8.8% and 4.1% for PDIS.
 - **In 20-step sessions the gain is gone.** The full slate ratios of earlier steps dominate the weight, as for CascadePDIS, and without normalizing it can be much worse: 43.8% ± 10.5 for "pushes sponsored" with slates of 5, against 24.5% ± 1.6 for SNCascadePDIS.
 
-**Limits:** 50 datasets per cell, so differences of a point or two are within noise; one catalog, the default world and logging policy; no normalized version of IndependentIPS; the pseudoinverse estimator from #27 isn't implemented. Reproduce with (about 10 minutes on 4 workers):
+**Limits:** 50 datasets per cell, so differences of a point or two are within noise; one catalog, the default world and logging policy; the pseudoinverse estimator from #27 isn't implemented. The findings above were written before the normalized versions below were added. Reproduce with (about 10 minutes on 4 workers):
 
 ```bash
 python -m recarena.slate_estimators --slate-sizes 2 3 5 --horizons 1 20 --sizes 1000 5000 --repeats 50 --truth 200000 --workers 4 --output results/independent_ips.md
 ```
+
+### Normalizing independent IPS (#39)
+
+In 20-step sessions IndependentIPS falls behind SNCascadePDIS, and normalizing is what took CascadePDIS from 70.5% to 26.0% of the true value (slates of 2, "pushes sponsored", 1,000 sessions). Two normalized versions can be asked for by name:
+
+- `SNIndependentIPS` normalizes the weight of each step and slot (the earlier steps' full slate ratios times the slot ratio) over sessions, as `SNCascadePDIS` does. Its denominator needs every active slot's probability, so the logs need `with_slot_log_prob(logs, old)` with no `where`. That costs a few times more quadrature than the nonzero slots alone, under a second for 200 sessions of 20 steps on one core.
+- `StepSNIndependentIPS` only normalizes the earlier steps' full slate weights, step by step, and leaves the slot ratios alone (each averages 1 under the logging policy). It needs slot probabilities only where a value isn't zero, and in one-step sessions it is exactly IndependentIPS.
+
+Both are consistent for costs, where independent IPS's assumption holds, and the tests check that against the true value in 3-step sessions. Their columns in [`results/independent_ips.md`](results/independent_ips.md) come from rerunning the command above, which adds them and leaves the other columns unchanged (checked on a small run with the same seed). Until that rerun is in, the table doesn't have them.
 
 ### How big is that bias without sampling noise? (#38)
 
