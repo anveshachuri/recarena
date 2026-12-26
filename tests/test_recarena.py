@@ -1448,14 +1448,72 @@ def test_slot_probabilities_sum_to_one_over_items_for_every_target_policy():
                 assert got.sum() == pytest.approx(1.0, abs=1e-10)
 
 
-def test_slot_probabilities_refuse_policies_too_peaked_for_the_quadrature():
-    scores = np.array([[8.0, 7.5, 0.0, 0.0, 0.0]])
+@pytest.mark.parametrize("slate_size", [2, 3, 4])
+@pytest.mark.parametrize("rest", [0.35, 0.1, 0.01, 1e-4, 1e-10])
+def test_peaked_slot_probabilities_match_brute_force(slate_size, rest):
+    """``rest`` is the probability outside the top ``slate_size - 1`` items, so the mass is 0.65 and up."""
+    n_items = 7
+    rng = np.random.default_rng(57)
+    top = rng.dirichlet(np.ones(slate_size - 1)) * (1.0 - rest)
+    p = rng.permutation(np.concatenate([top, rng.dirichlet(np.ones(n_items - slate_size + 1)) * rest]))
+    table = np.zeros((slate_size, n_items))
+    for slate in itertools.permutations(range(n_items), slate_size):
+        chance, left = 1.0, list(range(n_items))
+        for item in slate:
+            chance *= p[item] / sum(sorted(p[left]))  # Smallest first, so small sums keep their digits.
+            left.remove(item)
+        for j, item in enumerate(slate):
+            table[j, item] += chance
+    slates = np.repeat(np.arange(n_items)[:, None], slate_size, axis=1)
+    got = np.exp(plackett_luce_slot_log_prob(np.tile(np.log(p), (n_items, 1)), slates))
+    assert got.T == pytest.approx(table, rel=1e-9, abs=0)
+
+
+def test_peaked_and_flat_rows_can_be_mixed():
+    """Each row must get the same answer as on its own, in any order and with ``where``."""
+    scores = np.array([[8.0, 7.5, 0.0, 0.0, 0.0], [0.1, 0.0, 0.2, 0.0, 0.3], [12.0, 0.0, 3.0, 1.0, 0.0], [0.0, 0.3, 0.0, 0.1, 0.0]])
+    slates = np.array([[2, 0, 1], [0, 3, 4], [0, 2, 1], [4, 1, 0]])
+    where = np.array([[True, False, True], [True, True, True], [False, True, False], [False, False, True]])
+    alone = np.concatenate([plackett_luce_slot_log_prob(scores[[r]], slates[[r]]) for r in range(4)])
+    assert plackett_luce_slot_log_prob(scores, slates) == pytest.approx(alone, rel=1e-12)
+    some = plackett_luce_slot_log_prob(scores, slates, where)
+    assert some[where] == pytest.approx(alone[where], rel=1e-12)
+    assert np.isnan(some[~where]).all()
+
+
+def test_the_two_slot_integrals_agree_where_they_meet(monkeypatch):
+    """Rows with a mass just under the switch, done both ways."""
+    from recarena import policies
+
+    p = np.array([0.35, 0.24, 0.2, 0.1, 0.06, 0.05])  # The top two hold 0.59.
+    slates = np.repeat(np.arange(6)[:, None], 3, axis=1)
+    scores = np.tile(np.log(p), (6, 1))
+    flat = plackett_luce_slot_log_prob(scores, slates)
+    monkeypatch.setattr(policies, "_PEAKED_MASS", 0.5)
+    peaked = plackett_luce_slot_log_prob(scores, slates)
+    assert np.abs(np.exp(flat - peaked) - 1.0).max() < 1e-8
+    assert not np.array_equal(flat, peaked)  # The switch did move these rows to the other integral.
+
+
+def test_slot_probabilities_sum_to_one_for_near_greedy_policies():
+    config = SimConfig(slate_size=5)
+    catalog = Catalog.generate(config)
+    items = np.arange(config.n_items)
+    slates = np.repeat(items[:, None], config.slate_size, axis=1)
+    obs = np.zeros((config.n_items, config.n_topics + 2))
+    for temperature in (0.1, 0.05):
+        got = np.exp(SoftmaxPolicy(catalog, temperature=temperature).slot_log_prob(obs, slates))
+        assert got.sum(axis=0) == pytest.approx(np.ones(config.slate_size), abs=1e-10)
+
+
+def test_slot_probabilities_refuse_policies_with_almost_nothing_outside_the_top():
+    scores = np.array([[40.0, 39.5, 0.0, 0.0, 0.0]])
     with pytest.raises(ValueError, match="too peaked"):
         plackett_luce_slot_log_prob(scores, np.array([[2, 3, 4]]))
     # The first slot needs no quadrature, and where= can skip the rest.
     first_only = plackett_luce_slot_log_prob(scores, np.array([[2, 3, 4]]), np.array([[True, False, False]]))
     assert np.isnan(first_only[0, 1:]).all()
-    assert np.exp(first_only[0, 0]) == pytest.approx(1.0 / (np.exp(8.0) + np.exp(7.5) + 3.0))
+    assert np.exp(first_only[0, 0]) == pytest.approx(1.0 / (np.exp(40.0) + np.exp(39.5) + 3.0))
 
 
 def handmade_independent_logs():
