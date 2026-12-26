@@ -192,10 +192,29 @@ In a one-step session the expected value of IndependentIPS can be computed witho
 - **So the variance it saves wins at any realistic sample size.** For "pushes sponsored" and "much greedier" it would take over 340,000 logged sessions before the bias could outweigh the variance saved, and the smallest such bound for a target where it saves variance was over 40,000 sessions ("ignores quality", slates of 2). These are lower bounds, since the bias isn't resolved. Where the two estimators have the same variance (the targets close to the logging policy), that column means nothing.
 - **The computed RMSE matches #37's simulated one.** With slates of 5 and 5,000 sessions, IndependentIPS and CascadePDIS come out at 2.9% and 4.7% for "pushes sponsored" and 2.9% and 4.0% for "much greedier", against 3.0%, 4.7%, 2.9% and 4.3% from 50 simulated datasets.
 
-**Limits:** one-step sessions only; one catalog of 50 items, the default world and logging policy; targets are limited to ones the slot probability quadrature accepts, so very peaked targets weren't tried; the conditional means are ratios of batch sums, which adds a bias of order one over the number of times an item appears in a slot, at least a few hundred here. Reproduce with (about 4.5 minutes on one core):
+**Limits:** one-step sessions only; one catalog of 50 items, the default world and logging policy; near greedy targets are in the next section; the conditional means are ratios of batch sums, which adds a bias of order one over the number of times an item appears in a slot, at least a few hundred here. Reproduce with (about 4.5 minutes on one core):
 
 ```bash
 python -m recarena.independent_ips_bias --slate-sizes 2 3 5 --users 1000000 --batches 20 --seed 4004 --output results/independent_ips_bias.md
+```
+
+### Does the bias show up on near greedy targets? (#57)
+
+Yes, but it is still small. The slot probabilities used to refuse policies whose `slate_size - 1` most likely items hold over 60% of the probability. Those rows now use a slower integral, checked against brute force on 7 items to a relative error of 1e-9 with as little as 1e-10 of the probability left outside those items; it refuses rows with less than 1e-12 left. With it, the same calculation was run for the logging policy at temperatures 0.25, 0.1 and 0.05. At 0.05 the top `slate_size - 1` items hold 41%, 74% and 88% of the first step's probability for slates of 2, 3 and 5. Full tables are in [`results/independent_ips_peaked.md`](results/independent_ips_peaked.md). IndependentIPS's reward bias, with 1,000,000 users per slate size (shares of the true value, ± standard error from 20 batches):
+
+| Slate size | Temperature 0.25 | 0.1 | 0.05 |
+|---:|---:|---:|---:|
+| 2 | -0.05% ± 0.05 | -0.20% ± 0.07 | -0.37% ± 0.09 |
+| 3 | -0.16% ± 0.04 | -0.36% ± 0.05 | -0.62% ± 0.06 |
+| 5 | -0.14% ± 0.03 | -0.44% ± 0.05 | -0.74% ± 0.08 |
+
+- **It underestimates near greedy targets, and more so the greedier they are.** A second seed (4005) gave -0.19%, -0.27% and -0.36% at temperature 0.1 and -0.49%, -0.50% and -0.69% at 0.05. At 0.25 it gave +0.06%, -0.03% and -0.09%, so the bias there isn't settled.
+- **The variance it saves still wins at realistic sample sizes.** At temperatures 0.1 and 0.05, with either seed, it would take over 2 million logged sessions before the bias outweighs it. With slates of 5 at 0.05, the RMSE at 5,000 sessions is 6.6% against 125.0% for CascadePDIS. CascadePDIS's own numbers there are rough, since a few huge weights drive them: its standard deviation per session was 88 with one seed and 143 with the other.
+
+**Limits:** as in the section above, plus only one kind of near greedy target (the logging policy's own ranking, sharpened). Reproduce with (about a minute on one core):
+
+```bash
+python -m recarena.independent_ips_bias --slate-sizes 2 3 5 --users 1000000 --batches 20 --seed 4004 --temperatures 0.25 0.1 0.05 --output results/independent_ips_peaked.md
 ```
 
 ## What if hidden appeal follows what policies favor?
