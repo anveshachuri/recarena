@@ -24,6 +24,9 @@ estimator's per-session variance without simulating clicks, and with it the RMSE
 number of logged sessions. CascadePDIS, which is unbiased here, is scored the same way.
 
 python -m recarena.independent_ips_bias --slate-sizes 2 3 5 --users 1000000 --batches 20 --seed 4004
+
+With ``--temperatures``, the targets are instead the logging policy at those temperatures,
+to look at near greedy ones (issue #57).
 """
 
 from __future__ import annotations
@@ -49,6 +52,11 @@ def extra_targets(catalog: Catalog) -> list[SoftmaxPolicy]:
         SoftmaxPolicy(catalog, "prefers low quality", 1.0, -1.0, 0.0, 1.0),
         SoftmaxPolicy(catalog, "strongly prefers low quality", 1.0, -3.0, 0.0, 1.0),
     ]
+
+
+def temperature_targets(catalog: Catalog, temperatures: list[float]) -> list[SoftmaxPolicy]:
+    """The logging policy at other temperatures. Lower is closer to always showing the top items."""
+    return [SoftmaxPolicy(catalog, f"temperature {t:g}", temperature=t) for t in temperatures]
 
 
 def first_step_obs(config: SimConfig, n: int) -> np.ndarray:
@@ -187,6 +195,13 @@ def bias_rows(config, catalog, behavior, targets, users: int, batches: int, rng)
     return rows
 
 
+def top_mass(policy: SoftmaxPolicy, config: SimConfig) -> float:
+    """Probability held by the ``slate_size - 1`` most likely items at the first step."""
+    scores = policy.scores(first_step_obs(config, 1))[0]
+    p = np.exp(scores - scores.max())
+    return float(np.sort(p / p.sum())[::-1][: config.slate_size - 1].sum())
+
+
 def world(slate_size: int) -> SimConfig:
     return replace(SimConfig(), slate_size=slate_size, horizon=1)
 
@@ -203,7 +218,7 @@ def _crossover_text(row: BiasRow) -> str:
     return text if kind == "at" else f"over {text}"
 
 
-def render(results: dict[int, list[BiasRow]], users: int, batches: int, seed: int, seconds: float, command: str) -> str:
+def render(results: dict[int, list[BiasRow]], users: int, batches: int, seed: int, seconds: float, command: str, notes: tuple[str, ...] = ()) -> str:
     lines = [
         "# Independent IPS's reward bias in one-step sessions (issue #38)",
         "",
@@ -224,6 +239,8 @@ def render(results: dict[int, list[BiasRow]], users: int, batches: int, seed: in
         "given item i there is the same as the target's, and the bias is exactly zero (#37 and the tests check this by simulation).",
         "",
     ]
+    for note in notes:
+        lines += [note, ""]
     for k, rows in results.items():
         lines += [
             f"## Slates of {k}",
@@ -252,13 +269,33 @@ def render(results: dict[int, list[BiasRow]], users: int, batches: int, seed: in
     return "\n".join(lines)
 
 
-def run(slate_sizes: list[int], users: int, batches: int, seed: int) -> dict[int, list[BiasRow]]:
+def temperature_note(slate_sizes: list[int], temperatures: list[float]) -> str:
+    """Says what the ``--temperatures`` targets are and how peaked they are."""
+    held = []
+    for k in slate_sizes:
+        config = world(k)
+        targets = temperature_targets(Catalog.generate(config), temperatures)
+        shares = ", ".join(f"{100 * top_mass(p, config):.1f}%" for p in targets)
+        held.append(f"slates of {k}: {shares}")
+    return (
+        "The targets are the logging policy at temperatures " + ", ".join(f"{t:g}" for t in temperatures) + " (issue #57). "
+        "The share of each one's probability held by its slate size minus one most likely items, in the same order: "
+        + "; ".join(held) + "."
+    )
+
+
+def run(
+    slate_sizes: list[int], users: int, batches: int, seed: int, temperatures: list[float] | None = None
+) -> dict[int, list[BiasRow]]:
     results = {}
     for k in slate_sizes:
         config = world(k)
         catalog = Catalog.generate(config)
         behavior = SoftmaxPolicy(catalog, "logging")
-        targets = target_policies(catalog) + extra_targets(catalog)
+        if temperatures:
+            targets = temperature_targets(catalog, temperatures)
+        else:
+            targets = target_policies(catalog) + extra_targets(catalog)
         results[k] = bias_rows(config, catalog, behavior, targets, users, batches, np.random.default_rng([seed, k]))
     return results
 
@@ -269,6 +306,7 @@ def main() -> None:
     parser.add_argument("--users", type=int, default=1_000_000)
     parser.add_argument("--batches", type=int, default=20)
     parser.add_argument("--seed", type=int, default=4004)
+    parser.add_argument("--temperatures", type=float, nargs="+", default=None)
     parser.add_argument("--output", default=None)
     args = parser.parse_args()
     command = "python -m recarena.independent_ips_bias " + " ".join(
@@ -278,11 +316,13 @@ def main() -> None:
             f"--batches {args.batches}",
             f"--seed {args.seed}",
         ]
+        + (["--temperatures " + " ".join(f"{t:g}" for t in args.temperatures)] if args.temperatures else [])
         + ([f"--output {args.output}"] if args.output else [])
     )
     start = time.time()
-    results = run(args.slate_sizes, args.users, args.batches, args.seed)
-    report = render(results, args.users, args.batches, args.seed, time.time() - start, command)
+    results = run(args.slate_sizes, args.users, args.batches, args.seed, args.temperatures)
+    notes = (temperature_note(args.slate_sizes, args.temperatures),) if args.temperatures else ()
+    report = render(results, args.users, args.batches, args.seed, time.time() - start, command, notes)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as f:
             f.write(report)

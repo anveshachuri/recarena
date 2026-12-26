@@ -6,7 +6,17 @@ import pytest
 from recarena import Catalog, SimConfig, SoftmaxPolicy, collect
 from recarena.data import with_slot_log_prob
 from recarena.estimators import estimate_all_detailed
-from recarena.independent_ips_bias import BiasRow, bias_rows, expected_slot_rewards, render, slot_marginals
+from recarena.independent_ips_bias import (
+    BiasRow,
+    bias_rows,
+    expected_slot_rewards,
+    render,
+    run,
+    slot_marginals,
+    temperature_note,
+    temperature_targets,
+    top_mass,
+)
 
 # Four items and one fixed user, so every slate can be enumerated by hand.
 SMALL = SimConfig(n_items=4, n_topics=2, slate_size=2, horizon=1, catalog_seed=3, fixed_interest=(0.7, 0.3))
@@ -115,3 +125,25 @@ def test_crossover_by_hand():
     report = render({2: [row, unresolved]}, 100, 10, 1, 1.0, "cmd")
     assert "| t | 1.0000 ± 0.0000 | +10.00% ± 1.00 |" in report
     assert "| 1,600 |" in report and "| over 17,778 |" in report
+
+
+def test_bias_of_a_near_greedy_target_matches_enumeration():
+    """The slot probabilities used to refuse this target (issue #57)."""
+    catalog = Catalog.generate(SMALL)
+    behavior = SoftmaxPolicy(catalog)
+    (target,) = temperature_targets(catalog, [0.1])
+    assert top_mass(target, SMALL) > 0.6
+    truth, independent, second_i, second_c = enumerate_slates(SMALL, catalog, behavior, target)
+    (row,) = bias_rows(SMALL, catalog, behavior, [target], 40_000, 10, np.random.default_rng(63))
+    assert abs(row.truth - truth) <= 4 * row.truth_se
+    assert abs(row.bias - (independent - truth)) <= 4 * row.bias_se
+    assert row.independent_sd == pytest.approx(np.sqrt(second_i - independent**2), rel=0.03)
+    assert row.cascade_sd == pytest.approx(np.sqrt(second_c - truth**2), rel=0.03)
+
+
+def test_run_with_temperatures_scores_only_those_targets():
+    results = run([2], 20_000, 2, 1, [0.25, 0.05])
+    assert [r.target for r in results[2]] == ["temperature 0.25", "temperature 0.05"]
+    note = temperature_note([2], [0.25, 0.05])
+    assert "temperatures 0.25, 0.05" in note
+    assert note in render(results, 20_000, 2, 1, 1.0, "cmd", (note,))

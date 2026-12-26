@@ -12,6 +12,13 @@ from .simulator import Catalog
 # Gauss-Laguerre nodes for the slot probabilities below.
 _LAGUERRE_NODES, _LAGUERRE_WEIGHTS = laggauss(20)
 
+# Above this mass on the top ``slate_size - 1`` items, the slower integral for peaked policies is used.
+_PEAKED_MASS = 0.6
+# The least probability that must be left outside those items.
+_MIN_REST = 1e-12
+# Where the peaked integral starts and its step, both in log time.
+_LOG_TIME_START, _LOG_TIME_STEP = -20.0, 0.25
+
 
 def plackett_luce_slot_log_prob(
     scores: np.ndarray, slates: np.ndarray, where: np.ndarray | None = None, chunk: int = 4096
@@ -30,9 +37,12 @@ def plackett_luce_slot_log_prob(
     where ``e_j`` is the elementary symmetric polynomial of degree ``j``. Slot 0 is just
     ``p_i``. The integral is done with Gauss-Laguerre quadrature after rescaling ``s`` by
     one minus the largest mass that ``slate_size - 1`` items can hold, so the integrand
-    stays smooth. That is accurate to about 1e-12 when that mass is under one half, and
-    the function refuses policies where it is over 0.6 (checked against brute force in
-    the tests). The policies in this repo stay under 0.35.
+    stays smooth. That is accurate to about 1e-12 when that mass is under one half.
+
+    Rows where that mass is over 0.6 use a slower integral that works for peaked policies
+    (see ``_peaked_slot_log_prob``). The tests check it against brute force to a relative
+    error of 1e-9, with as little as 1e-10 of the probability left outside those items. The
+    function refuses rows with less than 1e-12 left.
 
     ``where`` (rows, slate_size), if given, picks the entries to compute. The others are NaN.
     """
@@ -61,14 +71,19 @@ def _slot_log_prob(scores: np.ndarray, slates: np.ndarray, where: np.ndarray) ->
     if len(rows) == 0:
         return out
     p = np.exp(logp[rows])
-    top = -np.sort(-p, axis=1)[:, : k - 1]
+    ordered = -np.sort(-p, axis=1)
+    top = ordered[:, : k - 1]
     largest = top[:, 0]
     mass = top.sum(axis=1)
-    if np.any(mass > 0.6):
-        raise ValueError(
-            "this policy is too peaked for the slot probability quadrature "
-            f"({k - 1} items hold up to {mass.max():.0%} of the probability; the limit is 60%)"
-        )
+    peaked = mass > _PEAKED_MASS
+    if peaked.any():
+        # Summed directly, since 1 - mass would lose its digits.
+        rest = ordered[peaked, k - 1 :].sum(axis=1)
+        hard = rows[peaked]
+        out[hard, 1:] = _peaked_slot_log_prob(logp[hard], p[peaked], rest, slates[hard], where[hard])[:, 1:]
+        rows, p, largest, mass = rows[~peaked], p[~peaked], largest[~peaked], mass[~peaked]
+        if len(rows) == 0:
+            return out
     rate = 1.0 - mass
     s = _LAGUERRE_NODES[None, :] / rate[:, None]  # (rows, nodes)
     # x_m = (exp(p_m s) - 1) * exp(-largest * s), between 0 and 1 since p_m <= largest.
@@ -101,6 +116,53 @@ def _slot_log_prob(scores: np.ndarray, slates: np.ndarray, where: np.ndarray) ->
         peak = log_terms.max(axis=1, keepdims=True)
         log_integral = peak[:, 0] + np.log(np.exp(log_terms - peak).sum(axis=1)) - np.log(rate[pick])
         out[r, j] = logp[r, items] + log_integral
+    return out
+
+
+def _peaked_slot_log_prob(
+    logp: np.ndarray, p: np.ndarray, rest: np.ndarray, slates: np.ndarray, where: np.ndarray
+) -> np.ndarray:
+    """Slot probabilities (slots 1 and up) for policies where a few items hold most of the mass.
+
+    Same integral as above, read as a race: item ``m`` arrives at an exponential time with
+    rate ``p_m``, and item ``i`` lands in slot ``j`` if exactly ``j`` others arrive before it:
+
+        p_i * integral over t > 0 of exp(-p_i t) * P(exactly j of the others arrived by t) dt.
+
+    The chance of exactly ``j`` arrivals is built one item at a time, leaving item ``i`` out,
+    from sums of positive terms, so nothing cancels. A peaked policy spreads the arrivals over
+    many time scales, so the integral uses equal steps in ``log t`` (the trapezoid rule, which
+    converges very fast for smooth integrands that vanish at both ends). ``rest`` is the
+    probability outside the top ``slate_size - 1`` items: past ``40 / rest`` at most
+    ``slate_size - 1`` arrivals has a chance of about ``exp(-40)``.
+    """
+    if np.any(rest < _MIN_REST):
+        raise ValueError(
+            "this policy is too peaked for the slot probabilities "
+            f"(only {rest.min():.1e} of the probability is outside its top {slates.shape[1] - 1} items; "
+            f"the limit is {_MIN_REST:.0e})"
+        )
+    n_rows, k = slates.shape
+    out = np.full((n_rows, k), np.nan)
+    log_t = np.arange(_LOG_TIME_START, np.log(40.0 / rest.min()) + _LOG_TIME_STEP, _LOG_TIME_STEP)
+    t = np.exp(log_t)
+    for j in range(1, k):
+        r = np.flatnonzero(where[:, j])
+        if len(r) == 0:
+            continue
+        items = slates[r, j]
+        count = np.zeros((j + 1, len(r), len(t)))  # Chance of each number of arrivals so far, up to j.
+        count[0] = 1.0
+        for m in range(p.shape[1]):
+            rate = np.where(items == m, 0.0, p[r, m])[:, None]  # Item i itself never arrives.
+            waiting = np.exp(-rate * t)
+            arrived = -np.expm1(-rate * t)
+            for c in range(j, 0, -1):
+                count[c] = count[c] * waiting + count[c - 1] * arrived
+            count[0] *= waiting
+        integral = _LOG_TIME_STEP * (np.exp(-p[r, items][:, None] * t) * count[j] * t).sum(axis=1)
+        with np.errstate(divide="ignore"):
+            out[r, j] = logp[r, items] + np.log(integral)
     return out
 
 
