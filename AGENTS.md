@@ -17,6 +17,7 @@ The full stress test takes a long time. Don't run it unless the task needs it.
 | File | Purpose |
 |---|---|
 | `src/recarena/simulator.py` | Batched users and catalog, the source of truth for behavior |
+| `src/recarena/user_models.py` | What users click, how interests and fatigue change, and when they leave (#7) |
 | `src/recarena/env.py` | Gymnasium wrapper around a batch of one |
 | `src/recarena/policies.py` | Slate policies with exact probabilities |
 | `src/recarena/data.py` | Logging sessions and measuring true values |

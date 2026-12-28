@@ -68,6 +68,29 @@ The second part of an `Estimate` is each session's influence on the estimate. Co
 
 To discount, pass `gamma` (between 0 and 1, default 1) to `true_value`, `estimate_all` or `estimate_all_detailed`. The value at step `t`, counting from 0, then counts `gamma ** t` times. Fitted Q evaluation and DR discount the next step's value the same way. `task.discounted_values` is `task.values` with the discount applied, and is the same array when `gamma` is 1, so use it in your own estimators. The benchmark and stress test don't take `gamma` yet, and all published results are undiscounted.
 
+Change how users behave by passing a user model. `ChoiceUsers` compare the whole slate and pick one item or nothing, instead of stopping at the first item they like:
+
+```python
+from dataclasses import replace
+from recarena import CascadeUsers, ChoiceUsers
+
+choice = replace(config, user_model=ChoiceUsers())
+print("true value:", round(true_value(choice, catalog, new, 200_000, rng).reward, 3))
+```
+
+To write your own, subclass `CascadeUsers` (the default) and override `choose` (which slot each user clicks), `update` (how interests and fatigue change) or `leave_chance`. With this one, nobody leaves after a single miss:
+
+```python
+class PatientUsers(CascadeUsers):
+    def leave_chance(self, sim, clicked, sponsored_share):
+        chance = super().leave_chance(sim, clicked, sponsored_share)
+        return np.where(sim.misses < 2, 0.0, chance)
+
+patient = replace(config, user_model=PatientUsers())
+```
+
+A user clicks at most one item per slate. The simulator still works out rewards, costs and what policies observe, and refuses clicks that couldn't have happened. All published results use the default.
+
 Or train an agent:
 
 ```python
@@ -407,8 +430,8 @@ The goal is a shared, trustworthy place to answer: **which offline evaluation me
 
 | Stage | What it adds |
 |---|---|
-| Now | One simulator, six estimators, and a stress test |
-| Next | Plug-in user models (estimators can already be plugged in), so anyone can benchmark their own world |
+| Now | One simulator, plug-in user models and estimators, and a stress test |
+| Next | Benchmarks and stress tests on worlds with other user models |
 | Then | Harder worlds, trained RL agents, warnings for when not to trust an estimate |
 | Later | Simulators calibrated to public datasets, and a public leaderboard of methods with reproducible results |
 | Open question | Choosing policies under budgets and fairness limits when you can only estimate their effects |

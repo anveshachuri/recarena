@@ -40,6 +40,7 @@ import numpy as np
 from .benchmark import target_policies
 from .policies import SoftmaxPolicy
 from .simulator import BatchSimulator, Catalog, SimConfig
+from .user_models import CascadeUsers
 
 SIZES = (1000, 5000)
 
@@ -91,6 +92,8 @@ def draw(config: SimConfig, catalog: Catalog, policies: list, n: int, rng: np.ra
 
     Returns the slates and expected slot rewards for each policy, all for the same users.
     """
+    if type(config.user_model) is not CascadeUsers:
+        raise ValueError("expected slot rewards are only worked out for CascadeUsers, the default user model")
     sim = BatchSimulator(config, catalog, n, rng)
     obs = sim.reset()
     out = []
