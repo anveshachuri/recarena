@@ -11,6 +11,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .user_models import CascadeUsers
+
 
 @dataclass(frozen=True)
 class SimConfig:
@@ -40,6 +42,8 @@ class SimConfig:
     appeal_sponsored_shift: float = 0.0
     # Extra chance of leaving after a miss, per unit of sponsored share in the slate.
     sponsored_annoyance: float = 0.0
+    # What users click, how their interests change and when they leave (issue #7).
+    user_model: CascadeUsers = CascadeUsers()
 
     def __post_init__(self) -> None:
         if self.slate_size > self.n_items:
@@ -125,6 +129,17 @@ class BatchSimulator:
         logit = c.click_slope * affinity + c.click_offset + c.hidden_appeal * self.catalog.appeal[items]
         return 1.0 / (1.0 + np.exp(-logit))
 
+    def _checked_choice(self, slot: np.ndarray, repeated: np.ndarray) -> np.ndarray:
+        """The user model's clicks, or an error if they couldn't have happened."""
+        slot = np.asarray(slot)
+        n, k = repeated.shape
+        if slot.shape != (n,) or not np.issubdtype(slot.dtype, np.integer) or np.any((slot < -1) | (slot >= k)):
+            raise ValueError(f"user_model.choose must return one integer per user, from -1 (no click) to {k - 1}")
+        rows = np.flatnonzero(slot >= 0)
+        if np.any(~self.alive[rows] | repeated[rows, slot[rows]]):
+            raise ValueError("user_model.choose clicked for a user who has left, or on a repeated item")
+        return slot
+
     def step(self, slates: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Advance every alive user. Returns rewards, costs, and who is still alive."""
         c = self.config
@@ -138,23 +153,18 @@ class BatchSimulator:
         slot_costs = np.zeros((n, k))
 
         # An item already shown earlier in the slate is not looked at again.
-        # Computed once for all slots and reused by the cascade and cost loops.
+        # Computed once for all slots and reused by the user model and the cost loop.
         repeated = np.zeros((n, k), dtype=bool)
         for slot in range(1, k):
             items = slates[:, slot]
             repeated[:, slot] = np.any(slates[:, :slot] == items[:, None], axis=1)
 
-        # Cascade: look down the slate in order and stop at the first click.
-        browsing = was_alive.copy()
-        for slot in range(k):
-            items = slates[:, slot]
-            looks = self.rng.random(n) < c.examine_decay**slot
-            clicks = self.rng.random(n) < self.click_probability(items)
-            hit = browsing & looks & clicks & ~repeated[:, slot]
-            rewards[hit] = self.catalog.quality[items[hit]]
-            slot_rewards[hit, slot] = rewards[hit]
-            clicked_item[hit] = items[hit]
-            browsing &= ~hit
+        chosen = self._checked_choice(c.user_model.choose(self, slates, repeated), repeated)
+        clicked = chosen >= 0
+        rows = np.flatnonzero(clicked)
+        clicked_item[rows] = slates[rows, chosen[rows]]
+        rewards[rows] = self.catalog.quality[clicked_item[rows]]
+        slot_rewards[rows, chosen[rows]] = rewards[rows]
 
         shown_sponsored = np.zeros(n)
         for slot in range(k):
@@ -165,22 +175,17 @@ class BatchSimulator:
         costs = np.where(was_alive, shown_sponsored / k, 0.0)
         self.last_slot_rewards, self.last_slot_costs = slot_rewards, slot_costs
 
-        # Showing a topic tires the user of it, whether or not they click.
-        shown_topics = self.catalog.topics[slates].mean(axis=1)
-        self.fatigue = c.fatigue_decay * self.fatigue + c.fatigue_rate * shown_topics
+        c.user_model.update(self, slates, clicked_item)
 
-        clicked = clicked_item >= 0
         clicked_topics = np.zeros_like(self.history)
         clicked_topics[clicked] = self.catalog.topics[clicked_item[clicked]]
         self.history = c.history_decay * self.history + (1.0 - c.history_decay) * clicked_topics
-        self.interest[clicked] = (1.0 - c.interest_drift) * self.interest[clicked] + c.interest_drift * clicked_topics[clicked]
         self.misses = np.where(clicked, 0.0, self.misses + 1.0)
 
-        # Users may give up after a miss, and they give up sooner after several.
-        leave_chance = np.clip(
-            c.leave_base + c.leave_per_miss * self.misses + c.sponsored_annoyance * shown_sponsored / k, 0.0, 1.0
-        )
-        leaves = ~clicked & (self.rng.random(n) < leave_chance)
+        leave_chance = np.asarray(c.user_model.leave_chance(self, clicked, shown_sponsored / k))
+        if leave_chance.shape != (n,) or not np.all((leave_chance >= 0.0) & (leave_chance <= 1.0)):
+            raise ValueError("user_model.leave_chance must return one chance between 0 and 1 per user")
+        leaves = self.rng.random(n) < leave_chance
         self.step_index += 1
         self.alive = was_alive & ~leaves
         if self.step_index >= c.horizon:

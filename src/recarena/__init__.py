@@ -15,10 +15,13 @@ from .estimators import (
 )
 from .policies import SoftmaxPolicy, UniformMixturePolicy
 from .simulator import BatchSimulator, Catalog, SimConfig
+from .user_models import CascadeUsers, ChoiceUsers
 
 __all__ = [
     "BatchSimulator",
+    "CascadeUsers",
     "Catalog",
+    "ChoiceUsers",
     "ESTIMATOR_NAMES",
     "Estimate",
     "EstimationTask",
