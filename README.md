@@ -185,6 +185,22 @@ estimate_all(logs, logs.rewards, new, config.examine_decay, rng, estimators=["SN
 python -m recarena.slate_estimators --slate-sizes 2 3 5 --horizons 1 20 --sizes 1000 5000 --repeats 200 --truth 500000
 ```
 
+### What if users compare every item before clicking? (#70)
+
+With `ChoiceUsers`, an appealing item in the last slot can take clicks away from the first one. CascadePDIS reweights the prefix up to the click, so the competing items below it still follow the logging policy. PDIS reweights the whole slate. The [comparison](results/choice_bias.md) separates the effect of that mismatch from sampling noise.
+
+For “much greedier” with ChoiceUsers, the one-step sum on eight items puts CascadePDIS bias at −0.083%, −0.090% and −0.100% of target reward for 2, 3 and 5 slots. The CascadeUsers control gives zero throughout. In the separate 50-item experiment with five slots and one step, the reduction in spread outweighed the bias for “much greedier”. RMSE fell from 0.03678 to 0.02174.
+
+Where did CascadePDIS have higher reward RMSE than PDIS with ChoiceUsers? In just three of 30 settings. For “slightly different” at three slots and one step the difference was +0.03 ± 0.06. For “pushes sponsored” at 20 steps it was +6.27 ± 3.20 at two slots and +82.28 ± 77.78 at five slots. These differences are in thousandths of reward, with one paired standard error. None exceeds two standard errors, so the ordering is uncertain with 100 logs per setting.
+
+The two experiments use different catalog sizes. The one-step sum is exact over slates and clicks for each sampled user. The simulated sessions use one 50-item catalog, and rare large weights can dominate both RMSE and its estimated standard error. Read the differences as paired estimates for this run.
+
+```bash
+python -m recarena.choice_bias --size 1000 --repeats 100 --truth 100000 --users 1000 --seed 4004 --workers 2 --output results/choice_bias.md
+```
+
+For the original reward and cost tables with a different user model, pass `--user-model choice` to `python -m recarena.slate_estimators`. The default remains `cascade`.
+
 ### What does a wrong slate assumption cost? (#27)
 
 `IndependentIPS` (the item-position estimator of Li et al. 2018) weights a value in slot j of a step by the ratio of the chance that the logged item lands in slot j, over everything else in the slate, times the full slate ratios of earlier steps. That assumes a slot's value depends only on its own item. Here it holds for costs within a step, since a slot adds cost only if its own item is sponsored, and fails for rewards, since a slot pays off only if nothing above it was clicked. So costs are the control. The logs need the slot probabilities, which `collect` doesn't compute because they are slow:
