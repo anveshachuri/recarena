@@ -436,6 +436,32 @@ SNPDIS divides by the weights it saw, which makes it steadier than PDIS but bias
 python -m recarena.snpdis_bias --coverage-dir results/coverage-run --output results/snpdis_bias.md
 ```
 
+## Can a width from the logs fix SNPDIS's far target intervals? (#52)
+
+Partly. `python -m recarena.snpdis_widths` tries three widths that need only the logs, plus a baseline that multiplies the usual standard error by a constant. Each has one constant, chosen as the smallest that covers 95% of far target cases in three stress test worlds and scored on the fourth. That choice needs the true values, which real logs don't have. Full tables, with costs and 1,000 sessions, are in [`results/snpdis_widths.md`](results/snpdis_widths.md). For rewards at 5,000 sessions, with 160 logged datasets (4 worlds, 5 catalogs, 8 each):
+
+| Interval | Far coverage | Far width | Far correlation | Near coverage | Near width |
+|---|---:|---:|---:|---:|---:|
+| normal | 65.6% ± 2.7 | 32.5% | 0.86 | 93.8% ± 1.7 | 5.8% |
+| studentized bootstrap | 74.1% ± 2.4 | 40.5% | 0.77 | 93.3% ± 1.8 | 5.8% |
+| usual standard error, scaled | 94.1% ± 1.4 | 74.8% | 0.86 | 100.0% | 13.5% |
+| upper bound on the variance | 93.1% ± 1.4 | 95.5% | 0.83 | 97.1% ± 1.1 | 7.1% |
+| Pareto tail, followed beyond the logs | 93.8% ± 1.5 | 74.3% | 0.53 | 95.0% ± 1.5 | 6.0% |
+| weights only, ignoring which outcomes they hit | 93.8% ± 1.3 | 67.6% | 0.09 | 97.9% ± 1.0 | 8.1% |
+
+Width is the median full width as a share of the true value. Correlation is between a dataset's error and its width, so a large one means that low estimates get narrow intervals.
+
+- **Far coverage can be won back, but the interval gets about twice as wide.** All four reached 93% to 94%, against 74.1% for the studentized bootstrap, and their median widths were 68% to 96% of the true value.
+- **Most of that comes from being wider, not smarter.** Scaling the usual standard error by 2.1 to 2.4 covered as much. What the other widths save is mostly on near targets, where the usual interval already covered 94%: scaling made it more than twice as wide, and the tail fit left it almost unchanged.
+- **The weights only width stops following the estimate down.** Its correlation with the error was 0.09 instead of 0.86.
+- **Costs need larger constants.** Scaling took 3.9 to 4.5 there, because the bias matters more. At 5,000 sessions the four covered 90.6% to 94.1% of far cases, with widths of 100% to 115% of the true value.
+
+**Limits:** a small run with one seed and one logging policy. The held-out world shares its catalogs, logging policy and target policies with the other three, so this doesn't show that a constant carries over to other targets. In single held-out worlds far coverage fell as low as 84% for rewards and 82% for costs. Reproduce with the coverage command above (for the true values), then:
+
+```bash
+python -m recarena.snpdis_widths --truth-file results/coverage-run/truth.csv --output results/snpdis_widths.md
+```
+
 ## How it's tested
 
 The tests compare the simulator with values worked out by hand from every possible slate, check the estimators against hand-calculated answers, and confirm that doubly robust stays unbiased even with a deliberately wrong model.
