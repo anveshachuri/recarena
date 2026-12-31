@@ -17,6 +17,7 @@ The full stress test takes a long time. Don't run it unless the task needs it.
 | File | Purpose |
 |---|---|
 | `src/recarena/simulator.py` | Batched users and catalog, the source of truth for behavior |
+| `src/recarena/user_models.py` | What users click, how interests and fatigue change, and when they leave (#7) |
 | `src/recarena/env.py` | Gymnasium wrapper around a batch of one |
 | `src/recarena/policies.py` | Slate policies with exact probabilities |
 | `src/recarena/data.py` | Logging sessions and measuring true values |
@@ -35,6 +36,7 @@ The full stress test takes a long time. Don't run it unless the task needs it.
 | `src/recarena/intervals.py` | Confidence intervals for the estimators: normal, bootstraps, empirical Bernstein, ESS-corrected (#14) |
 | `src/recarena/coverage.py` | How often those intervals contain the true value; splits into parts for GitHub Actions and resumes after an interruption (#14) |
 | `src/recarena/snpdis_bias.py` | How fast SNPDIS's far target bias shrinks and what it does to its interval, from a saved coverage run (#35) |
+| `src/recarena/snpdis_widths.py` | Whether a width from the logs fixes SNPDIS's far target intervals, with its constant chosen on other worlds (#52) |
 | `src/recarena/pick.py` | Picking a policy under a budget from logs, and how often the pick breaks it (#33) |
 | `tests/test_recarena.py` | Hand calculations and statistical checks |
 

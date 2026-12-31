@@ -283,16 +283,32 @@ def test_users_only_leave_after_a_miss_and_more_after_several():
 def test_later_slots_are_seen_less_and_first_click_stops_the_user():
     catalog = Catalog.generate(SMALL)
     n = 300_000
-    sim = BatchSimulator(SMALL, catalog, n, np.random.default_rng(20))
-    sim.reset()
-    best = np.argsort(sim.click_probability(np.arange(4) % 4 if False else np.zeros(n, dtype=int))[:1])[0]
-    assert best == 0
-    both = BatchSimulator(SMALL, catalog, n, np.random.default_rng(21))
-    both.reset()
-    rewards, _, _ = both.step(np.tile([0, 1], (n, 1)))
-    # At most one click, so each reward equals exactly one item's quality or zero.
-    allowed = np.array([0.0, catalog.quality[0], catalog.quality[1]])
-    assert np.all(np.min(np.abs(rewards[:, None] - allowed), axis=1) < 1e-12)
+    # Every user shares the fixed interest, so one probe user per item gives
+    # each item's click chance if looked at.
+    probe = BatchSimulator(SMALL, catalog, SMALL.n_items, np.random.default_rng(20))
+    probe.reset()
+    click = probe.click_probability(np.arange(SMALL.n_items))
+    target, blocker = int(np.argmax(click)), int(np.argmin(click))
+
+    # The same target in slot one, then in slot two behind the blocker.
+    rates = []
+    for seed, slate in [(21, [target, blocker]), (22, [blocker, target])]:
+        sim = BatchSimulator(SMALL, catalog, n, np.random.default_rng(seed))
+        sim.reset()
+        rewards, _, _ = sim.step(np.tile(slate, (n, 1)))
+        rates.append(np.mean(sim.last_slot_rewards[:, slate.index(target)] > 0))
+        # At most one click, so each reward is one item's quality or zero.
+        allowed = np.array([0.0, catalog.quality[target], catalog.quality[blocker]])
+        assert np.all(np.min(np.abs(rewards[:, None] - allowed), axis=1) < 1e-12)
+
+    # Slot one is always looked at. Slot two pays off only when the blocker
+    # was not clicked and the user looks that far, with chance examine_decay.
+    expected = [
+        click[target],
+        (1.0 - click[blocker]) * SMALL.examine_decay * click[target],
+    ]
+    for rate, want in zip(rates, expected):
+        assert within(rate, want, np.sqrt(want * (1.0 - want) / n))
 
 
 def test_cost_is_the_sponsored_share_and_repeats_count_once():

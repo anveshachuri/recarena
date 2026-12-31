@@ -1,4 +1,5 @@
 import itertools
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -8,6 +9,7 @@ from recarena.data import with_slot_log_prob
 from recarena.estimators import estimate_all_detailed
 from recarena.independent_ips_bias import (
     BiasRow,
+    batch_stats,
     bias_rows,
     expected_slot_rewards,
     render,
@@ -118,13 +120,67 @@ def test_same_target_has_no_bias():
 def test_crossover_by_hand():
     row = BiasRow("t", 1.0, 0.0, 1.1, 0.1, 0.01, 0.0, 0.0, independent_sd=3.0, cascade_sd=5.0)
     # Variance saved 25 - 9 = 16, bias squared 0.01: behind above 1,600 sessions.
-    assert row.crossover() == ("at", pytest.approx(1600))
     assert row.rmse(1600)[0] == pytest.approx(row.rmse(1600)[1])
+    # With the bias 2 standard errors either way: 16 / 0.12**2 and 16 / 0.08**2.
+    assert row.crossover() == ("at", pytest.approx(1111.1, abs=0.1), pytest.approx(2500))
     unresolved = BiasRow("t", 1.0, 0.0, 1.0, 0.01, 0.01, 0.0, 0.0, independent_sd=3.0, cascade_sd=5.0)
-    assert unresolved.crossover() == ("above", pytest.approx(16 / 0.03**2))
+    assert unresolved.crossover() == ("above", pytest.approx(16 / 0.03**2), np.inf)
+    # The error of the variances counts too: z = 0.1 / 4 = 0.025, and 1 / (0.025 + 2 * 0.005)**2 = 816.
+    assert replace(row, z_se=0.005).crossover() == ("at", pytest.approx(816.3, abs=0.1), pytest.approx(4444.4, abs=0.1))
+    assert replace(row, z_se=0.0125).crossover()[0] == "above"
+    assert replace(row, sd_gap_se=1.0).crossover() == ("unclear", 0.0, np.inf)
+    assert replace(row, sd_gap_se=0.9).crossover()[0] == "at"
+    assert replace(row, cascade_sd=2.0).crossover()[0] == "never"
     report = render({2: [row, unresolved]}, 100, 10, 1, 1.0, "cmd")
     assert "| t | 1.0000 ± 0.0000 | +10.00% ± 1.00 |" in report
-    assert "| 1,600 |" in report and "| over 17,778 |" in report
+    # Rounded outward to two digits.
+    assert "| 1,100 to 2,500 |" in report and "| over 17,000 |" in report
+    assert "10 sessions) |" not in report
+    assert "(12% from 10 sessions) |" in render({2: [replace(row, top_share=0.12)]}, 100, 10, 1, 1.0, "cmd")
+
+
+def exact_crossover(catalog, behavior, target):
+    truth, independent, second_i, second_c = enumerate_slates(SMALL, catalog, behavior, target)
+    return ((second_c - truth**2) - (second_i - independent**2)) / (independent - truth) ** 2
+
+
+def test_crossover_range_contains_the_enumerated_one():
+    catalog = Catalog.generate(SMALL)
+    behavior = SoftmaxPolicy(catalog)
+    target = SoftmaxPolicy(catalog, quality_weight=-3.0)
+    (row,) = bias_rows(SMALL, catalog, behavior, [target], 40_000, 20, np.random.default_rng(64))
+    kind, low, high = row.crossover()
+    assert kind == "at"
+    assert low < exact_crossover(catalog, behavior, target) < high < 1.5 * low
+
+
+@pytest.mark.parametrize("target", [{"quality_weight": -3.0}, {"temperature": 0.1}])
+def test_jackknife_errors_match_the_spread_across_runs(target):
+    catalog = Catalog.generate(SMALL)
+    behavior = SoftmaxPolicy(catalog)
+    target = SoftmaxPolicy(catalog, **target)
+    rng = np.random.default_rng(65)
+    rows = [bias_rows(SMALL, catalog, behavior, [target], 4_000, 20, rng)[0] for _ in range(150)]
+    for name in ("independent_sd", "cascade_sd"):
+        spread = np.std([getattr(r, name) for r in rows], ddof=1)
+        # A standard deviation from 150 runs is itself known to about 6%.
+        assert np.mean([getattr(r, name + "_se") for r in rows]) == pytest.approx(spread, rel=0.24)
+    # Two standard errors either way should contain it in about 95% of runs; 88% is 4 standard errors below.
+    exact = exact_crossover(catalog, behavior, target)
+    assert np.mean([low <= exact <= high for _, low, high in (r.crossover() for r in rows)]) > 0.88
+
+
+def test_top_share_counts_the_largest_sessions_of_all_batches():
+    """Ten in all, not ten for each batch."""
+    catalog = Catalog.generate(SMALL)
+    behavior = SoftmaxPolicy(catalog)
+    target = SoftmaxPolicy(catalog, quality_weight=-3.0)
+    (row,) = bias_rows(SMALL, catalog, behavior, [target], 4_000, 4, np.random.default_rng(66))
+    rng = np.random.default_rng(66)
+    stats = np.stack([batch_stats(SMALL, catalog, behavior, [target], 1_000, rng)[0] for _ in range(4)])
+    largest = sorted(stats[:, 5:].ravel())[-10:]
+    assert row.top_share == pytest.approx(sum(largest) / (1_000 * stats[:, 4].sum()))
+    assert 0 < row.top_share < 0.1
 
 
 def test_bias_of_a_near_greedy_target_matches_enumeration():

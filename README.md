@@ -68,6 +68,29 @@ The second part of an `Estimate` is each session's influence on the estimate. Co
 
 To discount, pass `gamma` (between 0 and 1, default 1) to `true_value`, `estimate_all` or `estimate_all_detailed`. The value at step `t`, counting from 0, then counts `gamma ** t` times. Fitted Q evaluation and DR discount the next step's value the same way. `task.discounted_values` is `task.values` with the discount applied, and is the same array when `gamma` is 1, so use it in your own estimators. The benchmark and stress test don't take `gamma` yet, and all published results are undiscounted.
 
+Change how users behave by passing a user model. `ChoiceUsers` compare the whole slate and pick one item or nothing, instead of stopping at the first item they like:
+
+```python
+from dataclasses import replace
+from recarena import CascadeUsers, ChoiceUsers
+
+choice = replace(config, user_model=ChoiceUsers())
+print("true value:", round(true_value(choice, catalog, new, 200_000, rng).reward, 3))
+```
+
+To write your own, subclass `CascadeUsers` (the default) and override `choose` (which slot each user clicks), `update` (how interests and fatigue change) or `leave_chance`. With this one, nobody leaves after a single miss:
+
+```python
+class PatientUsers(CascadeUsers):
+    def leave_chance(self, sim, clicked, sponsored_share):
+        chance = super().leave_chance(sim, clicked, sponsored_share)
+        return np.where(sim.misses < 2, 0.0, chance)
+
+patient = replace(config, user_model=PatientUsers())
+```
+
+A user clicks at most one item per slate. The simulator still works out rewards, costs and what policies observe, and refuses clicks that couldn't have happened. All published results use the default.
+
 Or train an agent:
 
 ```python
@@ -162,6 +185,22 @@ estimate_all(logs, logs.rewards, new, config.examine_decay, rng, estimators=["SN
 python -m recarena.slate_estimators --slate-sizes 2 3 5 --horizons 1 20 --sizes 1000 5000 --repeats 200 --truth 500000
 ```
 
+### What if users compare every item before clicking? (#70)
+
+With `ChoiceUsers`, an appealing item in the last slot can take clicks away from the first one. CascadePDIS reweights the prefix up to the click, so the competing items below it still follow the logging policy. PDIS reweights the whole slate. The [comparison](results/choice_bias.md) separates the effect of that mismatch from sampling noise.
+
+For “much greedier” with ChoiceUsers, the one-step sum on eight items puts CascadePDIS bias at −0.083%, −0.090% and −0.100% of target reward for 2, 3 and 5 slots. The CascadeUsers control gives zero throughout. In the separate 50-item experiment with five slots and one step, the reduction in spread outweighed the bias for “much greedier”. RMSE fell from 0.03678 to 0.02174.
+
+Where did CascadePDIS have higher reward RMSE than PDIS with ChoiceUsers? In just three of 30 settings. For “slightly different” at three slots and one step the difference was +0.03 ± 0.06. For “pushes sponsored” at 20 steps it was +6.27 ± 3.20 at two slots and +82.28 ± 77.78 at five slots. These differences are in thousandths of reward, with one paired standard error. None exceeds two standard errors, so the ordering is uncertain with 100 logs per setting.
+
+The two experiments use different catalog sizes. The one-step sum is exact over slates and clicks for each sampled user. The simulated sessions use one 50-item catalog, and rare large weights can dominate both RMSE and its estimated standard error. Read the differences as paired estimates for this run.
+
+```bash
+python -m recarena.choice_bias --size 1000 --repeats 100 --truth 100000 --users 1000 --seed 4004 --workers 2 --output results/choice_bias.md
+```
+
+For the original reward and cost tables with a different user model, pass `--user-model choice` to `python -m recarena.slate_estimators`. The default remains `cascade`.
+
 ### What does a wrong slate assumption cost? (#27)
 
 `IndependentIPS` (the item-position estimator of Li et al. 2018) weights a value in slot j of a step by the ratio of the chance that the logged item lands in slot j, over everything else in the slate, times the full slate ratios of earlier steps. That assumes a slot's value depends only on its own item. Here it holds for costs within a step, since a slot adds cost only if its own item is sponsored, and fails for rewards, since a slot pays off only if nothing above it was clicked. So costs are the control. The logs need the slot probabilities, which `collect` doesn't compute because they are slow:
@@ -198,7 +237,7 @@ Both are consistent for costs, where independent IPS's assumption holds, and the
 In a one-step session the expected value of IndependentIPS can be computed without importance weights: it is the sum over slots j and items i of the target's chance of item i in slot j times the logging policy's mean reward in slot j given item i there, and the truth uses the target's own mean. `python -m recarena.independent_ips_bias` estimates both from users and slates drawn from each policy, shares the users between the policies so their noise cancels in the difference, and also works out each estimator's per-session variance, so it gives the RMSE at any number of logged sessions. Full tables are in [`results/independent_ips_bias.md`](results/independent_ips_bias.md). What it found, with 1,000,000 users per slate size (shares of the true value, ± standard error from 20 batches):
 
 - **The bias is too small to resolve for every target and slate size tried.** That includes four targets further out than the usual five: "pushes sponsored hard" and three that ignore or prefer low quality items. Every estimate was between -0.07% and +0.16% of the true value, with standard errors of 0.04 to 0.09 points, and none is more than 2.2 standard errors from zero. The two targets that prefer low quality items lean positive at every slate size (+0.07% to +0.16%), so a real bias of about 0.1% there is possible. The handmade 4-item test catalog does show a clear bias, so the effect is real; with 50 items, which item sits in slot j hardly changes what is above it.
-- **So the variance it saves wins at any realistic sample size.** For "pushes sponsored" and "much greedier" it would take over 340,000 logged sessions before the bias could outweigh the variance saved, and the smallest such bound for a target where it saves variance was over 40,000 sessions ("ignores quality", slates of 2). These are lower bounds, since the bias isn't resolved. Where the two estimators have the same variance (the targets close to the logging policy), that column means nothing.
+- **So the variance it saves wins at any realistic sample size.** For "pushes sponsored" and "much greedier" it would take over 350,000 logged sessions before the bias could outweigh the variance saved, and over 40,000 for "ignores quality" with slates of 2. These are lower bounds, since the bias isn't resolved, and they allow for the noise in both variances (a jackknife over the batches, #64). "Slightly different" saves so little that its bound is only a few thousand sessions, and for "same as logging" and "more personalized" the two standard deviations are too close to tell apart.
 - **The computed RMSE matches #37's simulated one.** With slates of 5 and 5,000 sessions, IndependentIPS and CascadePDIS come out at 2.9% and 4.7% for "pushes sponsored" and 2.9% and 4.0% for "much greedier", against 3.0%, 4.7%, 2.9% and 4.3% from 50 simulated datasets.
 
 **Limits:** one-step sessions only; one catalog of 50 items, the default world and logging policy; near greedy targets are in the next section; the conditional means are ratios of batch sums, which adds a bias of order one over the number of times an item appears in a slot, at least a few hundred here. Reproduce with (about 4.5 minutes on one core):
@@ -218,7 +257,7 @@ Yes, but it is still small. The slot probabilities used to refuse policies whose
 | 5 | -0.14% ± 0.03 | -0.44% ± 0.05 | -0.74% ± 0.08 |
 
 - **It underestimates near greedy targets, and more so the greedier they are.** A second seed (4005) gave -0.19%, -0.27% and -0.36% at temperature 0.1 and -0.49%, -0.50% and -0.69% at 0.05. At 0.25 it gave +0.06%, -0.03% and -0.09%, so the bias there isn't settled.
-- **The variance it saves still wins at realistic sample sizes.** At temperatures 0.1 and 0.05, with either seed, it would take over 2 million logged sessions before the bias outweighs it. With slates of 5 at 0.05, the RMSE at 5,000 sessions is 6.6% against 125.0% for CascadePDIS. CascadePDIS's own numbers there are rough, since a few huge weights drive them: its standard deviation per session was 88 with one seed and 143 with the other.
+- **The variance it saves still wins at realistic sample sizes.** At temperatures 0.1 and 0.05, with either seed, it would take over 2 million logged sessions before the bias outweighs it. That number is rough, so the report gives a range (#64): 10 to 26 million sessions for slates of 3 at 0.05 with one seed, and 14 to 56 million with the other. With slates of 5 at 0.05, the RMSE at 5,000 sessions is 6.6% against 125.0% for CascadePDIS. CascadePDIS's own numbers there are rough, since a few huge weights drive them: its standard deviation per session was 88 ± 15 with one seed and 143 ± 40 with the other, and ten of the 1,000,000 sessions gave 72% and 89% of its second moment. The report marks such rows, because their standard errors and ranges can be too small.
 
 **Limits:** as in the section above, plus only one kind of near greedy target (the logging policy's own ranking, sharpened). Reproduce with (about a minute on one core):
 
@@ -406,6 +445,32 @@ SNPDIS divides by the weights it saw, which makes it steadier than PDIS but bias
 python -m recarena.snpdis_bias --coverage-dir results/coverage-run --output results/snpdis_bias.md
 ```
 
+## Can a width from the logs fix SNPDIS's far target intervals? (#52)
+
+Partly. `python -m recarena.snpdis_widths` tries three widths that need only the logs, plus a baseline that multiplies the usual standard error by a constant. Each has one constant, chosen as the smallest that covers 95% of far target cases in three stress test worlds and scored on the fourth. That choice needs the true values, which real logs don't have. Full tables, with costs and 1,000 sessions, are in [`results/snpdis_widths.md`](results/snpdis_widths.md). For rewards at 5,000 sessions, with 160 logged datasets (4 worlds, 5 catalogs, 8 each):
+
+| Interval | Far coverage | Far width | Far correlation | Near coverage | Near width |
+|---|---:|---:|---:|---:|---:|
+| normal | 65.6% ± 2.7 | 32.5% | 0.86 | 93.8% ± 1.7 | 5.8% |
+| studentized bootstrap | 74.1% ± 2.4 | 40.5% | 0.77 | 93.3% ± 1.8 | 5.8% |
+| usual standard error, scaled | 94.1% ± 1.4 | 74.8% | 0.86 | 100.0% | 13.5% |
+| upper bound on the variance | 93.1% ± 1.4 | 95.5% | 0.83 | 97.1% ± 1.1 | 7.1% |
+| Pareto tail, followed beyond the logs | 93.8% ± 1.5 | 74.3% | 0.53 | 95.0% ± 1.5 | 6.0% |
+| weights only, ignoring which outcomes they hit | 93.8% ± 1.3 | 67.6% | 0.09 | 97.9% ± 1.0 | 8.1% |
+
+Width is the median full width as a share of the true value. Correlation is between a dataset's error and its width, so a large one means that low estimates get narrow intervals.
+
+- **Far coverage can be won back, but the interval gets about twice as wide.** All four reached 93% to 94%, against 74.1% for the studentized bootstrap, and their median widths were 68% to 96% of the true value.
+- **Most of that comes from being wider, not smarter.** Scaling the usual standard error by 2.1 to 2.4 covered as much. What the other widths save is mostly on near targets, where the usual interval already covered 94%: scaling made it more than twice as wide, and the tail fit left it almost unchanged.
+- **The weights only width stops following the estimate down.** Its correlation with the error was 0.09 instead of 0.86.
+- **Costs need larger constants.** Scaling took 3.9 to 4.5 there, because the bias matters more. At 5,000 sessions the four covered 90.6% to 94.1% of far cases, with widths of 100% to 115% of the true value.
+
+**Limits:** a small run with one seed and one logging policy. The held-out world shares its catalogs, logging policy and target policies with the other three, so this doesn't show that a constant carries over to other targets. In single held-out worlds far coverage fell as low as 84% for rewards and 82% for costs. Reproduce with the coverage command above (for the true values), then:
+
+```bash
+python -m recarena.snpdis_widths --truth-file results/coverage-run/truth.csv --output results/snpdis_widths.md
+```
+
 ## How it's tested
 
 The tests compare the simulator with values worked out by hand from every possible slate, check the estimators against hand-calculated answers, and confirm that doubly robust stays unbiased even with a deliberately wrong model.
@@ -416,8 +481,8 @@ The goal is a shared, trustworthy place to answer: **which offline evaluation me
 
 | Stage | What it adds |
 |---|---|
-| Now | One simulator, six estimators, and a stress test |
-| Next | Plug-in user models (estimators can already be plugged in), so anyone can benchmark their own world |
+| Now | One simulator, plug-in user models and estimators, and a stress test |
+| Next | Benchmarks and stress tests on worlds with other user models |
 | Then | Harder worlds, trained RL agents, warnings for when not to trust an estimate |
 | Later | Simulators calibrated to public datasets, and a public leaderboard of methods with reproducible results |
 | Open question | Choosing policies under budgets and fairness limits when you can only estimate their effects |
